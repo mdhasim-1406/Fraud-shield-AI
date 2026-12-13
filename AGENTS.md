@@ -6,7 +6,7 @@ It is short on purpose. If anything here disagrees with the code, the code is ri
 ## What this is
 
 A local, offline-first fraud-detection demo for transactions.
-- **API**: FastAPI, `main.py`, port 8000. Each transaction is scored by FinBERT sentiment (0.3) and the LLM verdict (0.7). Score ≥0.8 means BLOCK, ≥0.6 means REVIEW.
+- **API**: FastAPI, `main.py`, port 8000. Final probability = 0.3 × FinBERT `overall_risk_score` + 0.6 × LLM `fraud_probability` + 0.1 × best RAG similarity (`main.py` analyze step 6). ≥0.8 means BLOCK, ≥0.6 means REVIEW, otherwise APPROVE.
 - **LLM**: local Ollama (`gemma2:2b`) through the OpenAI SDK, in `deepseek_detector.py`. The filename is historical: nothing calls DeepSeek or OpenRouter any more.
 - **RAG**: FAISS index of past fraud cases, in `rag_system.py`. The index is written to `models/fraud_index.faiss`, which is gitignored.
 - **Dashboard**: Gradio, `dashboard.py`, port 7860. It talks to the API over HTTP only.
@@ -49,6 +49,7 @@ There is no CI, linter or formatter configured. Match the surrounding style (4 s
 
 ## Known bugs (verified in code — fix deliberately, do not trip over them)
 
+0. **Critical, verified:** `/api/v1/analyze`, `/api/v1/batch`, the simulator and the dashboard send snake_case keys (`transaction_amount`, `user_id`), but `finbert_analyzer.build_financial_context` and `detect_behavioral_anomalies` read CamelCase keys (`Transaction_Amount`, `User_ID`). So the context text sent to the LLM and used for RAG hashing is `User Unknown ... for $0.00 ...`, and FinBERT anomaly checks see zeros. The LLM never sees the real transaction on the live API path. Fix by normalising keys in one place before analysis.
 1. `deepseek_detector.py:325,333` use `np`, but numpy is only imported inside `__main__`. The self-consistency path (high-value transactions, amount > 1000) raises `NameError`, which `analyze_transaction` swallows, so those transactions get the 0.5/REVIEW error result.
 2. `test_system.py:21` imports `DeepSeekFraudDetector` and `analyze_fraud_with_deepseek`, which no longer exist (renamed to `OllamaFraudDetector` and `analyze_fraud_locally`). Its LLM tests still key off `OPENROUTER_API_KEY`.
 3. `main.py:251,406` use an MD5 hash as the RAG "embedding" instead of the MiniLM model, so similarity results are meaningless.
@@ -70,7 +71,7 @@ Documentation drift: `working.md`, `FINAL_DELIVERY_REPORT.md` and `DASHBOARD_FIX
 - Commit and push to the working branch you were given.
 
 **Stop and ask (or leave a note in your final report) before you:**
-- Change the verdict weights or thresholds (0.3/0.7, 0.8/0.6, `HIGH_VALUE_THRESHOLD`). These are product decisions.
+- Change the verdict weights or thresholds (0.3/0.6/0.1, 0.8/0.6, `HIGH_VALUE_THRESHOLD`). These are product decisions.
 - Add a dependency, swap models or providers, or reintroduce any cloud LLM or API key. "Offline, no keys" is a core promise.
 - Modify or replace `synthetic_fraud_dataset.csv`, delete files, or rewrite git history.
 - Push to `main`, open PRs, or post on GitHub unless the task says so.
