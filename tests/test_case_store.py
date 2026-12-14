@@ -78,3 +78,43 @@ def test_zero_vectors_are_rejected_not_silently_indexed(tmp_path):
 def test_case_from_event_uses_canonical_text():
     c = case_from_event(TransactionEvent.model_validate(event()), 1, "history")
     assert c["case_id"] == "history:T_BASE" and "User USER_NEW_1" in c["text"] and "confirmed fraud" in c["text"]
+
+
+# ---- offline tfidf backend (the default; must never touch the network or import torch)
+
+def tfidf_cases(n=30):
+    places = ["Tokyo", "London", "Mumbai", "Sydney", "New York"]
+    cats = ["Electronics", "Travel", "Clothing", "Groceries", "Restaurants"]
+    return [{"case_id": f"h{i}", "label": 1,
+             "text": f"user u{i} online transaction in {places[i % 5]} at a {cats[i % 5]} merchant, {i % 5} failed attempts"}
+            for i in range(n)]
+
+
+def test_tfidf_store_roundtrip_without_passing_an_encoder(tmp_path):
+    import sys
+    from rag.case_store import TfidfEncoder, make_encoder
+    store = CaseStore.create(tmp_path, make_encoder("tfidf"), tfidf_cases())
+    assert isinstance(store.encoder, TfidfEncoder) and (tmp_path / "encoder.joblib").exists()
+    q = tfidf_cases()[7]["text"]
+    before = store.search(q, top_k=3)
+    reloaded = CaseStore.load(tmp_path)  # encoder restored from the store itself
+    assert reloaded.search(q, top_k=3) == before and before[0]["case_id"] == "h7"
+    assert all(0 <= h["similarity"] <= 1 for h in before) and before[0]["similarity"] == pytest.approx(1.0, abs=1e-3)
+    assert reloaded.add(tfidf_cases()) == 0 and len(reloaded) == reloaded.index.ntotal == 30
+    assert "sentence_transformers" not in sys.modules and "torch" not in sys.modules
+
+
+def test_tfidf_encoder_file_tamper_is_refused(tmp_path):
+    from rag.case_store import make_encoder
+    CaseStore.create(tmp_path, make_encoder("tfidf"), tfidf_cases())
+    (tmp_path / "encoder.joblib").write_bytes(b"not the real encoder")
+    with pytest.raises(CaseStoreError):
+        CaseStore.load(tmp_path)
+
+
+def test_backend_validation_and_too_few_cases(tmp_path):
+    from rag.case_store import make_encoder
+    with pytest.raises(ValueError):
+        make_encoder("openai")
+    with pytest.raises(CaseStoreError):
+        CaseStore.create(tmp_path, make_encoder("tfidf"), tfidf_cases(2))

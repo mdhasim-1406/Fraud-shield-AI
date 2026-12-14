@@ -19,8 +19,11 @@ class Settings:
     RULES_PATH = Path(os.getenv("RULES_PATH", ROOT / "rules" / "rules.yaml"))
     PROPOSALS_PATH = Path(os.getenv("PROPOSALS_PATH", ROOT / "artifacts" / "rule_proposals.json"))
     CASE_STORE_DIR = Path(os.getenv("CASE_STORE_DIR", ROOT / "artifacts" / "case_store"))
+    EMBEDDING_BACKEND = os.getenv("EMBEDDING_BACKEND", "tfidf")  # tfidf (offline) | minilm (downloads model)
     EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 
+    LLM_BACKEND = os.getenv("LLM_BACKEND", "deterministic")  # deterministic (template, offline) | ollama
+    MAX_CONCURRENT = int(os.getenv("MAX_CONCURRENT", "2"))  # simultaneous copilot investigations
     OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", os.getenv("LLM_MODEL", "gemma2:2b"))
     OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))

@@ -56,3 +56,12 @@ def test_manual_analyze_surfaces_validation_errors(live_api):
 
 def test_ui_builds():
     assert dashboard.create_ui() is not None
+
+
+def test_banner_describes_each_copilot_backend():
+    base = {"model": {"features": 32}, "rules": {"count": 4, "last_reload_error": None},
+            "case_store": {"available": True, "cases": 9, "reason": None}}
+    det = dashboard.banner({**base, "copilot": {"backend": "deterministic", "ollama": None}}, None)
+    assert "deterministic template" in det
+    down = dashboard.banner({**base, "copilot": {"backend": "ollama", "ollama": {"model": "m", "reachable": False}}}, None)
+    assert "not available" in down

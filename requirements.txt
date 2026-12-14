@@ -18,11 +18,8 @@ shap==0.54.1
 networkx==3.7
 joblib==1.6.0
 
-# Layer 4 RAG (async copilot only)
+# Layer 4 RAG (default EMBEDDING_BACKEND=tfidf needs only faiss + scikit-learn: no model downloads)
 faiss-cpu==1.16.1
-# UNVERIFIED here: the build sandbox cannot reach huggingface.co, so MiniLM inference was not exercised.
-# Pulls in torch; install the CPU wheel first if you want a smaller footprint.
-sentence-transformers==6.3.0
 
 # UI
 gradio==6.33.0

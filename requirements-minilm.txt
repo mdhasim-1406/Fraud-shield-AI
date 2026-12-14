@@ -1,0 +1,4 @@
+# Opt-in: EMBEDDING_BACKEND=minilm. Pulls torch and downloads all-MiniLM-L6-v2 from Hugging Face on first use.
+# UNVERIFIED in the build sandbox (huggingface.co is blocked there).
+-r requirements.txt
+sentence-transformers==6.3.0

@@ -161,3 +161,61 @@ def test_feedback_errors_are_explicit(env, req, status):
     with pytest.raises(FeedbackError) as e:
         feedback_service(env, []).submit(FeedbackRequest(**req))
     assert e.value.status == status
+
+
+# ---- deterministic backend (offline default) and concurrency cap
+
+def test_deterministic_backend_completes_without_any_llm(env):
+    def never(request):
+        raise AssertionError("deterministic backend must not call Ollama")
+    agent = CopilotAgent(env["tools"], "http://ollama", "m", transport=httpx.MockTransport(never), backend="deterministic")
+    inv = run(agent)
+    assert inv.status == "COMPLETED" and inv.model == "deterministic-template"
+    rep = inv.report
+    assert rep.recommended_action == inv.decision == "BLOCK" and "failed_transaction_count_7d" in rep.summary
+    assert any("SHAP" in e for e in rep.evidence)
+    assert rep.proposed_shadow_rule is None  # R001 (ACTIVE) already covers this case: no redundant draft
+
+
+def test_deterministic_backend_drafts_valid_shadow_rule_when_no_active_rule_fired(env):
+    res = env["scored"].get("TX_F")
+    env["scored"].put("TX_N", {**res, "transaction_id": "TX_N", "active_rules": [],
+                               "shap_top": [{"feature": "transaction_distance", "value": 4200.5, "shap": 0.4},
+                                            {"feature": "location", "value": "Tokyo", "shap": -0.1}]})
+    agent = CopilotAgent(env["tools"], "http://ollama", "m", backend="deterministic")
+    agent.enqueue("TX_N", "REVIEW")
+    inv = asyncio.run(agent.investigate("TX_N"))
+    draft = inv.report.proposed_shadow_rule
+    assert draft.condition == "transaction_distance >= 4200.5" and draft.action == "REVIEW"
+    prop = env["proposals"].get(inv.proposal_id)
+    assert prop["status"] == "DRAFT" and prop["rule"]["mode"] == "SHADOW"
+
+
+def test_unknown_backend_rejected(env):
+    with pytest.raises(ValueError):
+        CopilotAgent(env["tools"], "http://ollama", "m", backend="gpt")
+
+
+def test_max_concurrent_bounds_parallel_ollama_calls(env):
+    import asyncio as aio
+    state = {"now": 0, "peak": 0}
+
+    async def handler(request):
+        state["now"] += 1
+        state["peak"] = max(state["peak"], state["now"])
+        await aio.sleep(0.05)
+        state["now"] -= 1
+        return httpx.Response(200, json={"message": {"content": json.dumps({**GOOD, "proposed_shadow_rule": None})}})
+
+    res = env["scored"].get("TX_F")
+    for i in range(6):
+        env["scored"].put(f"C{i}", {**res, "transaction_id": f"C{i}"})
+    agent = CopilotAgent(env["tools"], "http://ollama", "m", transport=httpx.MockTransport(handler), max_concurrent=2)
+
+    async def go():
+        for i in range(6):
+            agent.enqueue(f"C{i}", "BLOCK")
+        return await aio.gather(*(agent.investigate(f"C{i}") for i in range(6)))
+
+    out = aio.run(go())
+    assert all(i.status == "COMPLETED" for i in out) and state["peak"] == 2

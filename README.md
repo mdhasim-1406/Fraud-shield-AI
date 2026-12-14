@@ -10,7 +10,8 @@ POST /api/v1/analyze  (sync, ~15-25 ms p50, no LLM)
   → ALLOW | STEP_UP | REVIEW | BLOCK
         │ flagged only
         ▼
-async SOC copilot: fixed tool sequence → local Ollama → validated report + drafted SHADOW rule
+async SOC copilot: fixed tool sequence → deterministic template (default) or local Ollama → validated report
+                    + drafted SHADOW rule
 analyst feedback → labels, case store, promote drafted rule into rules.yaml (SHADOW)
 ```
 
@@ -29,8 +30,7 @@ analyst feedback → labels, case store, promote drafted rule into rules.yaml (S
 pip install -r requirements.txt
 python scripts/audit_and_prepare.py     # validate the CSV, temporal split, leakage checks
 python -m models.train                   # ~10 s; writes artifacts/model/* and artifacts/eval_report.json
-python -m rag.case_store --limit 2000    # optional: MiniLM + FAISS case store for the copilot (downloads the model once)
-ollama pull gemma2:2b && ollama serve    # optional: copilot LLM (OLLAMA_MODEL to change)
+# Nothing else to download: the offline tfidf case store is built on first API start (or: python -m rag.case_store).
 ```
 
 ## Run
@@ -41,12 +41,20 @@ python dashboard.py   # Gradio on :7860 (API_BASE_URL to point elsewhere)
 python -m pytest -q   # full suite (trains a small model in a temp dir; no network needed)
 ```
 
-Without Ollama, scoring is unaffected and investigations end as `FAILED_LLM_UNAVAILABLE`. Without a case store,
-the similar-cases tool reports it as unavailable. Nothing falls back to made-up scores or demo rows.
+Opt-in upgrades (both off by default, both need downloads):
+
+```bash
+pip install -r requirements-minilm.txt && EMBEDDING_BACKEND=minilm python -m rag.case_store   # neural embeddings
+ollama pull gemma2:2b && ollama serve && LLM_BACKEND=ollama python main.py                     # LLM reports
+```
+
+With `LLM_BACKEND=ollama` and Ollama down, investigations end as `FAILED_LLM_UNAVAILABLE`; scoring is unaffected.
+A store built with one embedding backend is refused by the other. Nothing falls back to made-up scores or demo rows.
 
 ## Endpoints
 
-`GET /health` · `POST /api/v1/analyze` · `POST /api/v1/analyze/batch` · `GET /api/v1/investigations/{tx_id}` ·
+`GET /health` · `POST /api/v1/analyze` · `POST /api/v1/analyze/batch` · `GET /api/v1/transaction/{tx_id}` ·
+`GET /api/v1/investigations/{tx_id}` ·
 `GET /api/v1/rules` · `POST /api/v1/feedback` · `GET /api/v1/recent-transactions` · `GET /api/v1/stats`
 
 ```bash

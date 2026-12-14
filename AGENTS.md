@@ -13,8 +13,9 @@ python -m models.train                    # refresh artifacts/ after any feature
 SIMULATOR_ENABLED=false DEBUG=false python main.py   # real server check (needs artifacts/)
 ```
 
-- The suite needs no network: Ollama is mocked with `httpx.MockTransport`, MiniLM with a fake encoder
-  (`tests/test_case_store.py::FakeEncoder`). Real MiniLM and Ollama runs need the HF model and a local Ollama.
+- The suite needs no network: Ollama is mocked with `httpx.MockTransport`; the case store is tested with the real
+  offline tfidf encoder and a fake encoder (`tests/test_case_store.py::FakeEncoder`). Never download models or pull
+  Ollama models in this repo's default flows; `minilm` / `ollama` backends are opt-in only and unverified in the sandbox.
 - `artifacts/` is gitignored. `main.py` refuses to start without `artifacts/model/*` (run `python -m models.train`).
 - Historical reports (`working.md`, `FINAL_DELIVERY_REPORT.md`, `DASHBOARD_FIX_SUMMARY.md`) describe the removed v1
   (FinBERT, OpenRouter, port 7861). Do not cite them.

@@ -2,17 +2,20 @@
 
 Files in the store dir: index.faiss, cases.json, manifest.json (count, dim, encoder, sha256 of both files).
 load() refuses any store whose files disagree, so a restart can never misalign or duplicate vector IDs.
-Usage: python -m rag.case_store [--limit N]   (builds from training-split fraud cases; needs the HF model or cache)
+Usage: python -m rag.case_store [--limit N]   (EMBEDDING_BACKEND=tfidf by default: offline; minilm needs the HF model)
 """
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Protocol
+from typing import Any, Dict, List, Optional, Protocol
 
 import faiss
+import joblib
 import numpy as np
+from sklearn.decomposition import TruncatedSVD
+from sklearn.feature_extraction.text import TfidfVectorizer
 
 MANIFEST_VERSION = 1
 
@@ -41,6 +44,46 @@ class MiniLMEncoder:
         return self.model.encode(texts, normalize_embeddings=True, convert_to_numpy=True, batch_size=64).astype("float32")
 
 
+class TfidfEncoder:
+    """Offline default (EMBEDDING_BACKEND=tfidf): TF-IDF + TruncatedSVD, fitted on the case corpus, no downloads.
+
+    shortcut: lexical/latent-semantic similarity only; set EMBEDDING_BACKEND=minilm for neural embeddings.
+    """
+    name = "tfidf-svd"
+
+    def __init__(self, n_components: int = 128):
+        self.n_components, self.vectorizer, self.svd, self.dim = n_components, None, None, 0
+
+    def fit(self, texts: List[str]) -> "TfidfEncoder":
+        vectorizer = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True)
+        X = vectorizer.fit_transform(texts)
+        k = min(self.n_components, X.shape[1] - 1, X.shape[0] - 1)
+        if k < 2:
+            raise CaseStoreError("need at least 3 diverse cases to fit the tfidf encoder")
+        self.vectorizer, self.svd, self.dim = vectorizer, TruncatedSVD(n_components=k, random_state=42).fit(X), k
+        return self
+
+    def encode(self, texts: List[str]) -> np.ndarray:
+        if self.svd is None:
+            raise CaseStoreError("tfidf encoder is not fitted")
+        return self.svd.transform(self.vectorizer.transform(texts)).astype("float32")
+
+    def save(self, path: Path) -> None:
+        joblib.dump(self, path)
+
+    @staticmethod
+    def load(path: Path) -> "TfidfEncoder":
+        return joblib.load(path)  # only called after the file's sha256 matched the manifest
+
+
+def make_encoder(backend: str, model_name: str = "sentence-transformers/all-MiniLM-L6-v2") -> Encoder:
+    if backend == "tfidf":
+        return TfidfEncoder()
+    if backend == "minilm":
+        return MiniLMEncoder(model_name)
+    raise ValueError(f"EMBEDDING_BACKEND must be 'tfidf' or 'minilm', got {backend!r}")
+
+
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -61,6 +104,8 @@ class CaseStore:
     # ---- lifecycle
     @classmethod
     def create(cls, directory: Path, encoder: Encoder, cases: List[Dict[str, Any]]) -> "CaseStore":
+        if hasattr(encoder, "fit") and getattr(encoder, "svd", True) is None:
+            encoder.fit([c["text"] for c in cases])
         store = cls(directory, encoder, faiss.IndexFlatIP(encoder.dim), [])
         store.add(cases)
         if not cases:
@@ -68,13 +113,21 @@ class CaseStore:
         return store
 
     @classmethod
-    def load(cls, directory: Path, encoder: Encoder) -> "CaseStore":
+    def load(cls, directory: Path, encoder: Optional[Encoder] = None) -> "CaseStore":
         d = Path(directory)
         paths = {n: d / n for n in ("index.faiss", "cases.json", "manifest.json")}
         missing = [n for n, p in paths.items() if not p.exists()]
         if missing:
             raise CaseStoreError(f"case store at {d} is missing {missing}; run: python -m rag.case_store")
         m = json.loads(paths["manifest.json"].read_text())
+        if encoder is None:  # restore the encoder the store was built with
+            enc_path = d / "encoder.joblib"
+            if m.get("encoder_sha256"):
+                if not enc_path.exists() or _sha(enc_path) != m["encoder_sha256"]:
+                    raise CaseStoreError("refusing to load case store: encoder.joblib missing or checksum mismatch")
+                encoder = TfidfEncoder.load(enc_path)
+            else:
+                encoder = MiniLMEncoder(m["encoder"])
         problems = []
         if m.get("encoder") != encoder.name or m.get("dim") != encoder.dim:
             problems.append(f"built with {m.get('encoder')}/{m.get('dim')}, loading with {encoder.name}/{encoder.dim}")
@@ -93,12 +146,18 @@ class CaseStore:
         tmp_index, tmp_cases = self.dir / "index.faiss.tmp", self.dir / "cases.json.tmp"
         faiss.write_index(self.index, str(tmp_index))
         tmp_cases.write_text(json.dumps(self.cases))
+        tmp_enc = self.dir / "encoder.joblib.tmp"
+        if hasattr(self.encoder, "save"):
+            self.encoder.save(tmp_enc)
         manifest = {"version": MANIFEST_VERSION, "count": len(self.cases), "dim": self.encoder.dim,
-                    "encoder": self.encoder.name, "index_sha256": _sha(tmp_index), "cases_sha256": _sha(tmp_cases)}
+                    "encoder": self.encoder.name, "index_sha256": _sha(tmp_index), "cases_sha256": _sha(tmp_cases),
+                    "encoder_sha256": _sha(tmp_enc) if tmp_enc.exists() else None}
         tmp_manifest = self.dir / "manifest.json.tmp"
         tmp_manifest.write_text(json.dumps(manifest, indent=2))
         os.replace(tmp_index, self.dir / "index.faiss")
         os.replace(tmp_cases, self.dir / "cases.json")
+        if tmp_enc.exists():
+            os.replace(tmp_enc, self.dir / "encoder.joblib")
         os.replace(tmp_manifest, self.dir / "manifest.json")  # last: a crash before this fails the checksum on load
 
     # ---- operations
@@ -135,17 +194,23 @@ def case_from_event(event, label: int, source: str) -> Dict[str, Any]:
             "location": event.location, "failed_transaction_count_7d": event.failed_transaction_count_7d}
 
 
-def main(argv=None) -> None:
+def build_default_store(directory: Path, backend: str, limit: int = 2000) -> CaseStore:
+    """Embed training-split fraud cases (never val/test) into a fresh store."""
     from config import settings
     from schema import TransactionEvent, load_dataset, split_labels
+    df = load_dataset(settings.DATASET_PATH)
+    frauds = df[(split_labels(df["timestamp"]) == "train") & (df["fraud_label"] == 1)].head(limit)
+    cases = [case_from_event(TransactionEvent.model_validate(r), 1, "history") for r in frauds.to_dict("records")]
+    return CaseStore.create(directory, make_encoder(backend, settings.EMBEDDING_MODEL), cases)
+
+
+def main(argv=None) -> None:
+    from config import settings
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=2000, help="max training fraud cases to embed")
     args = ap.parse_args(argv)
-    df = load_dataset(settings.DATASET_PATH)
-    frauds = df[(split_labels(df["timestamp"]) == "train") & (df["fraud_label"] == 1)].head(args.limit)
-    cases = [case_from_event(TransactionEvent.model_validate(r), 1, "history") for r in frauds.to_dict("records")]
-    store = CaseStore.create(settings.CASE_STORE_DIR, MiniLMEncoder(settings.EMBEDDING_MODEL), cases)
-    print(f"case store built: {len(store)} cases at {settings.CASE_STORE_DIR}")
+    store = build_default_store(settings.CASE_STORE_DIR, settings.EMBEDDING_BACKEND, args.limit)
+    print(f"case store built: {len(store)} cases ({store.encoder.name}) at {settings.CASE_STORE_DIR}")
 
 
 if __name__ == "__main__":

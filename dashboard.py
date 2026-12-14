@@ -54,15 +54,22 @@ def api_post(path: str, payload: dict):
 
 # ---------------------------------------------------------------- pure formatting (unit-tested)
 
+def copilot_status(cp: dict) -> str:
+    ol = cp["ollama"]
+    if cp["backend"] == "deterministic":
+        return "**Copilot** deterministic template reports (LLM_BACKEND=ollama for a local LLM)"
+    ok = ol.get("reachable") and ol.get("model_pulled")
+    return "**Copilot** " + (f"{ol['model']} ready" if ok else f"⚠️ {ol['model']} not available — investigations will fail explicitly")
+
+
 def banner(health: Optional[dict], error: Optional[str]) -> str:
     if error:
         return f"### 🔴 API OFFLINE — {error}\nNo data is shown while the API is down."
-    cs, ol, rules = health["case_store"], health["ollama"], health["rules"]
+    cs, rules = health["case_store"], health["rules"]
     parts = [f"🟢 **Scoring engine** ready ({health['model']['features']} features)",
              f"**Rules** {rules['count']}" + (f" ⚠️ reload error: {rules['last_reload_error']}" if rules["last_reload_error"] else ""),
              "**Case store** " + (f"{cs['cases']} cases" if cs["available"] else f"⚠️ unavailable ({cs['reason']})"),
-             "**Copilot LLM** " + (f"{ol['model']} ready" if ol.get("reachable") and ol.get("model_pulled")
-                                   else f"⚠️ {ol['model']} not available — investigations will fail explicitly")]
+             copilot_status(health["copilot"])]
     return " · ".join(parts)
 
 
@@ -201,7 +208,7 @@ def create_ui() -> gr.Blocks:
                         with gr.Row():
                             confirm = gr.Button("Confirm Fraud", variant="stop")
                             false_pos = gr.Button("False Positive")
-                            promote = gr.Button("Promote Rule to Shadow", variant="primary")
+                            promote = gr.Button("Promote Draft Rule to Shadow", variant="primary")
                         feedback_out = gr.Markdown()
             with gr.Tab("Manual analyze"):
                 payload = gr.Code(json.dumps(EXAMPLE_EVENT, indent=2), language="json", label="TransactionEvent")

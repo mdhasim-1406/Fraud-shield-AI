@@ -4,6 +4,7 @@ Sync path (POST /analyze, /analyze/batch): schema -> features -> LightGBM + SHAP
 Async path: flagged decisions (STEP_UP / REVIEW / BLOCK) queue a copilot investigation as a background task.
 """
 import asyncio
+import json
 import logging
 import statistics
 from collections import Counter, deque
@@ -35,12 +36,21 @@ class BatchRequest(BaseModel):
 
 
 def load_case_store(directory: Path):
-    """Return (store, reason). Missing store is reported, never replaced by fake embeddings."""
-    if not (Path(directory) / "manifest.json").exists():
-        return None, f"no case store at {directory}; build it with: python -m rag.case_store"
+    """Return (store, reason). The offline tfidf store is built on first start; minilm must be built explicitly.
+    A missing or broken store is reported, never replaced by fake embeddings."""
+    directory = Path(directory)
     try:
-        from rag.case_store import CaseStore, MiniLMEncoder
-        return CaseStore.load(directory, MiniLMEncoder(settings.EMBEDDING_MODEL)), None
+        from rag.case_store import CaseStore, build_default_store
+        if not (directory / "manifest.json").exists():
+            if settings.EMBEDDING_BACKEND != "tfidf":
+                return None, f"no case store at {directory}; build it with: python -m rag.case_store"
+            return build_default_store(directory, "tfidf"), None
+        stored = json.loads((directory / "manifest.json").read_text())["encoder"]
+        expected = "tfidf-svd" if settings.EMBEDDING_BACKEND == "tfidf" else settings.EMBEDDING_MODEL
+        if stored != expected:
+            return None, (f"case store was built with {stored} but EMBEDDING_BACKEND={settings.EMBEDDING_BACKEND}; "
+                          f"delete {directory} or rebuild with: python -m rag.case_store")
+        return CaseStore.load(directory), None
     except Exception as e:  # noqa: BLE001 - surfaced in /health and every similar-case tool call
         logger.error("case store unavailable: %s", e)
         return None, f"{type(e).__name__}: {e}"
@@ -48,7 +58,8 @@ def load_case_store(directory: Path):
 
 class AppState:
     def __init__(self, artifacts_dir: Path, rules_path: Path, proposals_path: Path, history,
-                 case_store_loader: Callable[[], tuple], ollama_transport: Optional[httpx.AsyncBaseTransport]):
+                 case_store_loader: Callable[[], tuple], ollama_transport: Optional[httpx.AsyncBaseTransport],
+                 llm_backend: str):
         self.rules = build_rule_engine(rules_path)
         self.scorer = Scorer.load(artifacts_dir, self.rules, history=history)
         self.scored = BoundedStore(10_000)
@@ -58,7 +69,7 @@ class AppState:
         self.proposals = ProposalStore(proposals_path)
         tools = CopilotTools(self.scored, self.proposals, RULE_CONTEXT_FIELDS, lambda: self.case_store)
         self.copilot = CopilotAgent(tools, settings.OLLAMA_BASE_URL, settings.OLLAMA_MODEL, settings.OLLAMA_TIMEOUT,
-                                    transport=ollama_transport)
+                                    transport=ollama_transport, backend=llm_backend, max_concurrent=settings.MAX_CONCURRENT)
         self.feedback = FeedbackService(Path(artifacts_dir) / "feedback.jsonl", self.scored, self.proposals, rules_path,
                                         RULE_CONTEXT_FIELDS, self.scorer.add_label, lambda: self.case_store)
 
@@ -79,13 +90,15 @@ def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = 
                proposals_path: Path = settings.PROPOSALS_PATH, history_path: Optional[Path] = settings.DATASET_PATH,
                case_store_loader: Optional[Callable[[], tuple]] = None,
                ollama_transport: Optional[httpx.AsyncBaseTransport] = None,
-               simulator_enabled: bool = settings.SIMULATOR_ENABLED) -> FastAPI:
+               simulator_enabled: bool = settings.SIMULATOR_ENABLED,
+               llm_backend: str = settings.LLM_BACKEND) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         history = load_dataset(history_path) if history_path else None
         app.state.fs = AppState(Path(artifacts_dir), Path(rules_path), Path(proposals_path), history,
-                                case_store_loader or (lambda: load_case_store(settings.CASE_STORE_DIR)), ollama_transport)
+                                case_store_loader or (lambda: load_case_store(settings.CASE_STORE_DIR)), ollama_transport,
+                                llm_backend)
         logger.info("FraudShield ready: %d rules, history=%d rows, case_store=%s", len(app.state.fs.rules.specs),
                     0 if history is None else len(history), "ok" if app.state.fs.case_store else "unavailable")
         sim_task = None
@@ -111,21 +124,24 @@ def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = 
     @app.get("/health")
     async def health():
         s = fs()
-        ollama = {"base_url": settings.OLLAMA_BASE_URL, "model": settings.OLLAMA_MODEL}
-        try:
-            async with httpx.AsyncClient(base_url=settings.OLLAMA_BASE_URL, timeout=1.0, transport=ollama_transport) as c:
-                tags = (await c.get("/api/tags")).json().get("models", [])
-                ollama["reachable"] = True
-                ollama["model_pulled"] = any(m.get("name", "").startswith(settings.OLLAMA_MODEL) for m in tags)
-        except Exception as e:  # noqa: BLE001 - reported, scoring does not depend on Ollama
-            ollama.update(reachable=False, error=f"{type(e).__name__}: {e}")
+        ollama = None  # only probed when the copilot actually uses Ollama
+        if s.copilot.backend == "ollama":
+            ollama = {"base_url": settings.OLLAMA_BASE_URL, "model": settings.OLLAMA_MODEL}
+            try:
+                async with httpx.AsyncClient(base_url=settings.OLLAMA_BASE_URL, timeout=1.0,
+                                             transport=ollama_transport) as c:
+                    tags = (await c.get("/api/tags")).json().get("models", [])
+                    ollama["reachable"] = True
+                    ollama["model_pulled"] = any(m.get("name", "").startswith(settings.OLLAMA_MODEL) for m in tags)
+            except Exception as e:  # noqa: BLE001 - reported, scoring does not depend on Ollama
+                ollama.update(reachable=False, error=f"{type(e).__name__}: {e}")
         return {
             "status": "ok", "scoring_engine": "ready",
             "model": {"features": len(s.scorer.meta["features"]), "dataset_sha256": s.scorer.meta["dataset_sha256"][:12]},
             "rules": {"count": len(s.rules.specs), "last_reload_error": s.rules.last_reload_error},
             "case_store": {"available": s.case_store is not None, "cases": len(s.case_store) if s.case_store else 0,
                            "reason": s.case_store_error},
-            "ollama": ollama,
+            "copilot": {"backend": s.copilot.backend, "ollama": ollama},
         }
 
     @app.post("/api/v1/analyze")
@@ -144,6 +160,14 @@ def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = 
             except DuplicateTransaction as e:
                 results.append({"transaction_id": event.transaction_id, "error": str(e), "status_code": 409})
         return {"count": len(results), "results": results}
+
+    @app.get("/api/v1/transaction/{tx_id}")
+    def transaction(tx_id: str):
+        result = fs().scored.get(tx_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"transaction {tx_id} was not scored by this server")
+        inv = fs().copilot.get(tx_id)
+        return {**result, "investigation_status": inv.status if inv else None}
 
     @app.get("/api/v1/investigations/{tx_id}")
     def investigation(tx_id: str):

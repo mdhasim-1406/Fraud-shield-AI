@@ -19,7 +19,8 @@ POST /api/v1/analyze (sync, deterministic, target p50 < 100 ms, no LLM, no FinBE
   → if decision != ALLOW: schedule async L4 investigation (never awaited by the request)
 
 L4 async (copilot/agent.py, rag/case_store.py)
-  deterministic harness runs read-only tools in fixed order → local Ollama → Pydantic-validated report
+  deterministic harness runs read-only tools in fixed order → LLM_BACKEND (deterministic template | local Ollama)
+  → Pydantic-validated report; embeddings via EMBEDDING_BACKEND (tfidf offline | minilm opt-in)
   tools: get_shap_explanation, get_velocity_and_graph_context, search_similar_fraud_cases, draft_shadow_rule
   GET /api/v1/investigations/{tx_id}; POST /api/v1/feedback (labels + promote drafted rule to SHADOW)
 ```
@@ -41,7 +42,11 @@ Non-negotiable rules:
 7. **Leak-free ML.** Temporal split only (train Jan–Aug, val Sep–Oct, test Nov–Dec 2023). Fit the
    IsolationForest, calibrator and any target statistics on train (calibrator on val) only. `risk_score` and
    `fraud_label` are never model features (see leakage note).
-8. **Keep the UI stack**: Gradio (`dashboard.py`). Upgrade views; no framework rewrite.
+8. **Zero downloads by default.** `pip install -r requirements.txt`, training, FAISS indexing, API start-up and
+   `pytest` work fully offline. Defaults: `EMBEDDING_BACKEND=tfidf` (TF-IDF + SVD, fitted on the case corpus and
+   persisted in the store), `LLM_BACKEND=deterministic` (template report from tool outputs, labelled
+   `deterministic-template`). `minilm` (`requirements-minilm.txt`, downloads a model) and `ollama` are explicit opt-ins.
+9. **Keep the UI stack**: Gradio (`dashboard.py`). Upgrade views; no framework rewrite.
 
 ## Dataset (`synthetic_fraud_dataset.csv`, never modify)
 
@@ -100,7 +105,7 @@ Shared-device, shared-IP or shared-card rings are **not** derivable; code must s
 | `features/graph_features.py` | networkx user↔attribute graph features |
 | `features/pipeline.py` | shared online/offline feature builder (same code path for train and serve) |
 | `models/anomaly.py`, `models/train.py`, `models/scorer.py` | IsolationForest, LightGBM training + report, online scorer + SHAP + decision |
-| `rag/case_store.py` | MiniLM + FAISS (cosine) + aligned metadata + manifest checksum |
+| `rag/case_store.py` | tfidf/MiniLM encoders + FAISS (cosine) + aligned metadata + manifest checksums |
 | `copilot/agent.py`, `copilot/feedback.py` | async investigation harness, job store, rule drafting; analyst feedback + rule promotion |
 | `main.py`, `simulation_manager.py`, `dashboard.py` | API (`create_app` factory), simulator (HTTP client only), Gradio UI |
 | `tests/` | pytest suite; `conftest.py` trains a 20 % sample model once per session and mocks Ollama/MiniLM |
@@ -113,14 +118,17 @@ Shared-device, shared-IP or shared-card rings are **not** derivable; code must s
 pip install -r requirements.txt
 python scripts/audit_and_prepare.py          # validate CSV, write artifacts/splits.json, fail on leakage
 python -m models.train                        # train IsolationForest + LightGBM, write artifacts/ + eval_report.json
-python -m rag.case_store --limit 2000         # build the MiniLM/FAISS case store (needs the HF model or cache)
+python -m rag.case_store --limit 2000         # (re)build the FAISS case store; API start-up auto-builds the offline tfidf one
 python -m pytest -q                           # full suite; must pass before any phase is called done
 DEBUG=false python main.py                    # API :8000 (needs artifacts/ from models.train)
 python dashboard.py                           # Gradio :7860 (API_BASE_URL, DASHBOARD_PORT)
 ```
 
-Ollama (`OLLAMA_BASE_URL`, default `http://localhost:11434`; `OLLAMA_MODEL`, default `gemma2:2b`) is only
-needed by L4. Without it, investigations end as `FAILED_LLM_UNAVAILABLE` and scoring is unaffected.
+Opt-ins: `LLM_BACKEND=ollama` (`OLLAMA_BASE_URL`, default `http://localhost:11434`; `OLLAMA_MODEL`, default
+`gemma2:2b`; unreachable → `FAILED_LLM_UNAVAILABLE`, scoring unaffected) and `EMBEDDING_BACKEND=minilm`
+(`pip install -r requirements-minilm.txt`; a store built with one backend is refused by the other).
+`MAX_CONCURRENT` (default 2) caps simultaneous Ollama investigations; batch scoring itself is serial because the
+velocity store is order-dependent.
 
 Verified baseline (full train, Nov–Dec 2023 test split): PR-AUC 0.7786, ROC-AUC 0.8212; at every threshold
 precision 1.0, recall 0.6348, FPR 0.0, which is identical to the `failed_transaction_count_7d == 4` baseline. Serving

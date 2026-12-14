@@ -14,10 +14,10 @@ def test_health_reports_components(make_client):
     with make_client() as c:
         h = c.get("/health").json()
         assert h["scoring_engine"] == "ready" and h["rules"]["count"] >= 4
-        assert h["case_store"]["available"] and h["ollama"]["reachable"] and h["ollama"]["model_pulled"]
+        assert h["case_store"]["available"] and h["copilot"]["ollama"]["reachable"] and h["copilot"]["ollama"]["model_pulled"]
     with make_client(up=False, with_store=False) as c:
         h = c.get("/health").json()
-        assert not h["ollama"]["reachable"] and h["case_store"] == {"available": False, "cases": 0, "reason": "not built"}
+        assert not h["copilot"]["ollama"]["reachable"] and h["case_store"] == {"available": False, "cases": 0, "reason": "not built"}
 
 
 def test_analyze_allow_has_no_investigation(make_client):
@@ -108,3 +108,21 @@ def test_simulator_posts_schema_valid_events_through_real_api(make_client, datas
         asyncio.run(sim.run(max_cycles=10))
         assert sim.sent >= 10
         assert c.get("/api/v1/stats").json()["total_scored"] == sim.sent
+
+
+def test_deterministic_backend_is_default_offline_path(make_client):
+    with make_client(up=False, llm_backend="deterministic") as c:
+        h = c.get("/health").json()
+        assert h["copilot"] == {"backend": "deterministic", "ollama": None}
+        c.post("/api/v1/analyze", json=event(transaction_id="DET1", failed_transaction_count_7d=4))
+        inv = c.get("/api/v1/investigations/DET1").json()
+        assert inv["status"] == "COMPLETED" and inv["model"] == "deterministic-template"
+        assert inv["report"]["recommended_action"] == inv["decision"]
+
+
+def test_transaction_endpoint(make_client):
+    with make_client() as c:
+        c.post("/api/v1/analyze", json=event(transaction_id="TR1", failed_transaction_count_7d=4))
+        r = c.get("/api/v1/transaction/TR1").json()
+        assert r["transaction_id"] == "TR1" and r["investigation_status"] == "COMPLETED" and len(r["shap_top"]) == 5
+        assert c.get("/api/v1/transaction/NOPE").status_code == 404

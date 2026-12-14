@@ -66,10 +66,10 @@ def make_client(artifacts, tmp_path, dataset):
     from test_case_store import FakeEncoder, cases
     store = CaseStore.create(tmp_path / "cases", FakeEncoder(), cases(5))
 
-    def make(up=True, with_store=True):
+    def make(up=True, with_store=True, llm_backend="ollama"):
         from main import create_app
         app = create_app(artifacts_dir=artifacts, rules_path=rules, proposals_path=tmp_path / "proposals.json",
-                         history_path=hist, ollama_transport=ollama_transport(up=up), simulator_enabled=False,
+                         history_path=hist, ollama_transport=ollama_transport(up=up), simulator_enabled=False, llm_backend=llm_backend,
                          case_store_loader=(lambda: (store, None)) if with_store else (lambda: (None, "not built")))
         return TestClient(app)
     return make

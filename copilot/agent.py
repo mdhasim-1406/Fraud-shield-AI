@@ -3,6 +3,7 @@ Ollama model for a JSON report, and validates it with Pydantic. It never changes
 
 Statuses are explicit: PENDING, RUNNING, COMPLETED, FAILED_LLM_UNAVAILABLE, FAILED_INVALID_OUTPUT, FAILED_TOOL_ERROR.
 """
+import asyncio
 import json
 import logging
 import os
@@ -19,9 +20,11 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from rules.engine import Action, RuleSpec
+from schema import CATEGORICAL_FIELDS
 
 logger = logging.getLogger("fraudshield.copilot")
 FLAGGED = ("STEP_UP", "REVIEW", "BLOCK")
+BACKENDS = ("deterministic", "ollama")
 Status = Literal["PENDING", "RUNNING", "COMPLETED", "FAILED_LLM_UNAVAILABLE", "FAILED_INVALID_OUTPUT", "FAILED_TOOL_ERROR"]
 
 
@@ -169,6 +172,38 @@ class CopilotTools:
         return self.proposals.add(spec, tx_id, pattern_summary)
 
 
+# ---------------------------------------------------------------- deterministic backend
+
+def template_report(decision: str, outputs: Dict[str, Any]) -> InvestigationReport:
+    """Offline report built only from tool outputs. It restates the engine's decision; it never re-scores."""
+    shap, ctx, sim = (outputs["get_shap_explanation"], outputs["get_velocity_and_graph_context"],
+                      outputs["search_similar_fraud_cases"])
+    factors, vel = shap["top_factors"], ctx["velocity"]
+    fired = [r["id"] for r in shap["active_rules"]]
+    drivers = ", ".join(f"{f['feature']}={f['value']} ({f['shap']:+.2f})" for f in factors[:3])
+    summary = (f"Decision {decision} at model probability {shap['probability']:.3f}. Top drivers: {drivers}. "
+               + (f"Active rules fired: {', '.join(fired)}. " if fired else "No active rule fired. ")
+               + f"Anomaly score {ctx['anomaly_score']:.2f}.")
+    evidence = [f"SHAP {f['feature']}={f['value']} contributes {f['shap']:+.3f} log-odds" for f in factors]
+    evidence.append(f"velocity: {vel.get('vel_count_1h')} prior tx in 1h, {vel.get('vel_count_24h')} in 24h, "
+                    f"{vel.get('vel_count_7d')} in 7d")
+    if not sim["available"]:
+        evidence.append(f"similar-case search unavailable: {sim['reason']}")
+    elif sim["cases"]:
+        evidence.append(f"nearest fraud case {sim['cases'][0]['case_id']} similarity {sim['cases'][0]['similarity']}")
+
+    # Draft a SHADOW rule from the strongest fraud-ward driver only when no ACTIVE rule already covers the case.
+    draft = None
+    top = next((f for f in factors if f["shap"] > 0 and f["value"] is not None and f["feature"] != "anomaly_score"), None)
+    if not fired and top is not None:
+        cond = (f"{top['feature']} == {top['value']!r}" if top["feature"] in CATEGORICAL_FIELDS
+                else f"{top['feature']} >= {top['value']!r}")
+        draft = RuleDraft(name=f"Draft: elevated {top['feature']}", condition=cond, action=decision,
+                          rationale=f"{top['feature']} was the strongest fraud-ward driver ({top['shap']:+.2f} log-odds)")
+    return InvestigationReport(summary=summary, fraud_pattern=f"driven by {top['feature'] if top else factors[0]['feature']}",
+                               evidence=evidence, recommended_action=decision, proposed_shadow_rule=draft)
+
+
 # ---------------------------------------------------------------- agent
 
 SYSTEM_PROMPT = """You are a fraud investigation assistant for a SOC analyst. You receive tool outputs about one
@@ -186,9 +221,13 @@ Never invent fields or facts that are not in the tool outputs."""
 
 class CopilotAgent:
     def __init__(self, tools: CopilotTools, base_url: str, model: str, timeout: float = 120.0,
-                 transport: Optional[httpx.AsyncBaseTransport] = None, max_attempts: int = 2):
+                 transport: Optional[httpx.AsyncBaseTransport] = None, max_attempts: int = 2,
+                 backend: str = "ollama", max_concurrent: int = 2):
+        if backend not in BACKENDS:
+            raise ValueError(f"LLM_BACKEND must be one of {BACKENDS}, got {backend!r}")
         self.tools, self.base_url, self.model, self.timeout = tools, base_url.rstrip("/"), model, timeout
-        self.transport, self.max_attempts = transport, max_attempts
+        self.transport, self.max_attempts, self.backend = transport, max_attempts, backend
+        self._sem = asyncio.Semaphore(max(1, max_concurrent))  # bounds simultaneous Ollama calls after a big batch
         self.jobs = BoundedStore()
 
     def enqueue(self, tx_id: str, decision: str) -> Optional[Investigation]:
@@ -217,7 +256,8 @@ class CopilotAgent:
         inv = self.jobs.get(tx_id)
         if inv is None:
             raise KeyError(f"no investigation queued for {tx_id}")
-        inv = self._update(inv, status="RUNNING", model=self.model)
+        inv = self._update(inv, status="RUNNING",
+                           model=self.model if self.backend == "ollama" else "deterministic-template")
         try:
             outputs = {
                 "get_shap_explanation": self.tools.get_shap_explanation(tx_id),
@@ -227,7 +267,13 @@ class CopilotAgent:
         except Exception as e:  # noqa: BLE001 - recorded as an explicit failed status
             return self._update(inv, status="FAILED_TOOL_ERROR", error=f"{type(e).__name__}: {e}")
         inv = self._update(inv, tool_outputs=outputs)
+        if self.backend == "deterministic":
+            report = template_report(inv.decision, outputs)
+            return self._finish(inv, tx_id, report)
+        async with self._sem:
+            return await self._ask_ollama(inv, tx_id, outputs)
 
+    async def _ask_ollama(self, inv: Investigation, tx_id: str, outputs: Dict[str, Any]) -> Investigation:
         fields = ", ".join(sorted(self.tools.allowed))
         messages = [{"role": "system", "content": SYSTEM_PROMPT.replace("{fields}", fields)},
                     {"role": "user", "content": json.dumps({"transaction_id": tx_id, "tool_outputs": outputs}, default=str)}]
@@ -248,6 +294,9 @@ class CopilotAgent:
         if report is None:
             return self._update(inv, status="FAILED_INVALID_OUTPUT", error=last_error)
 
+        return self._finish(inv, tx_id, report)
+
+    def _finish(self, inv: Investigation, tx_id: str, report: InvestigationReport) -> Investigation:
         proposal_id, proposal_error = None, None
         if report.proposed_shadow_rule is not None:
             try:
