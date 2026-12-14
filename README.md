@@ -1,131 +1,67 @@
-# Fraud Shield AI — Local Fraud Detection System
+# FraudShield AI v2 — local hybrid fraud intelligence
 
-Enterprise-grade AI-powered fraud detection system that runs **fully offline** using local LLMs via Ollama. No data leaves your machine, no API keys required.
-
-## Overview
-
-This system analyzes financial transactions through a multi-model pipeline:
-
-- **FinBERT** — Financial sentiment analysis and behavioral anomaly detection (local HuggingFace model)
-- **Local LLM (Ollama)** — Fraud reasoning engine using gemma2:2b (or any Ollama-hosted model)
-- **FAISS RAG** — Historical fraud pattern retrieval and similarity search
-- **FastAPI** — REST API backend
-- **Gradio** — SOC-style monitoring dashboard
-
-## Architecture
+Offline-first fraud scoring with a strict split between a **millisecond, deterministic sync path** and an
+**async LLM copilot** that only looks at flagged transactions. No data leaves the machine; no API keys.
 
 ```
-Transaction Data (CSV)
-       │
-FinBERT Analyzer (local)    Ollama LLM (local, gemma2:2b)
-       │                            │
-       ▼                            ▼
-   Sentiment Scores ──► Orchestrator ◄── RAG (FAISS)
-                            │
-                            ▼
-                     Verdict (APPROVE / REVIEW / BLOCK)
-                            │
-                            ▼
-                   FastAPI + Gradio Dashboard
+POST /api/v1/analyze  (sync, ~15-25 ms p50, no LLM)
+  TransactionEvent schema → velocity + graph features → IsolationForest anomaly_score (feature only)
+  → LightGBM (calibrated) + SHAP top-5 → rules.yaml (ACTIVE decide, SHADOW only log)
+  → ALLOW | STEP_UP | REVIEW | BLOCK
+        │ flagged only
+        ▼
+async SOC copilot: fixed tool sequence → local Ollama → validated report + drafted SHADOW rule
+analyst feedback → labels, case store, promote drafted rule into rules.yaml (SHADOW)
 ```
 
-## Components
-
-| Module | File | Role |
-|---|---|---|
-| Data Processing | `data_loader.py` | CSV ingestion, validation, batch processing |
-| FinBERT Analysis | `finbert_analyzer.py` | Financial sentiment + anomaly detection (local) |
-| LLM Reasoning | `deepseek_detector.py` | Fraud reasoning via Ollama (gemma2:2b) |
-| RAG System | `rag_system.py` | FAISS vector DB for historical fraud patterns |
-| FastAPI Backend | `main.py` | REST API orchestrating the full pipeline |
-| Gradio Dashboard | `dashboard.py` | SOC-style monitoring cockpit |
-| Simulation | `simulation_manager.py` | Real-time transaction stream generator |
+| Layer | Code |
+|---|---|
+| Canonical schema | `schema.py` (snake_case, CamelCase, camelCase and CSV keys all normalize; unknown/missing fields → 422) |
+| L1 rules | `rules/engine.py`, `rules/rules.yaml` (safe AST evaluator, ACTIVE/SHADOW, expiry, hot reload, backtest) |
+| L2 ML + velocity | `features/velocity_store.py`, `features/pipeline.py`, `models/train.py`, `models/scorer.py` |
+| L3 anomaly + graph | `models/anomaly.py`, `features/graph_features.py` |
+| L4 copilot + RAG | `copilot/agent.py`, `copilot/feedback.py`, `rag/case_store.py` |
+| API / UI / load | `main.py`, `dashboard.py` (Gradio), `simulation_manager.py` |
 
 ## Setup
 
-### 1. Install Ollama and pull a model
-
 ```bash
-# Install Ollama (Linux)
-curl -fsSL https://ollama.ai/install.sh | sh
-
-# Pull the default model (gemma2:2b)
-ollama pull gemma2:2b
-
-# Start Ollama server
-ollama serve
-```
-
-Keep the Ollama server running in the background — the fraud detector connects to it at `http://localhost:11434/v1`.
-
-### 2. Clone and install Python dependencies
-
-```bash
-git clone https://github.com/mdhasim-1406/Fraud-shield-AI.git
-cd Fraud-shield-AI
-python -m venv venv
-source venv/bin/activate
 pip install -r requirements.txt
+python scripts/audit_and_prepare.py     # validate the CSV, temporal split, leakage checks
+python -m models.train                   # ~10 s; writes artifacts/model/* and artifacts/eval_report.json
+python -m rag.case_store --limit 2000    # optional: MiniLM + FAISS case store for the copilot (downloads the model once)
+ollama pull gemma2:2b && ollama serve    # optional: copilot LLM (OLLAMA_MODEL to change)
 ```
 
-### 3. Start the system
+## Run
 
 ```bash
-# Terminal 1: FastAPI backend
-python main.py
-
-# Terminal 2: Gradio dashboard
-python dashboard.py
+python main.py        # API on :8000; starts the simulator unless SIMULATOR_ENABLED=false
+python dashboard.py   # Gradio on :7860 (API_BASE_URL to point elsewhere)
+python -m pytest -q   # full suite (trains a small model in a temp dir; no network needed)
 ```
 
-API available at `http://localhost:8000`, dashboard at `http://localhost:7860`.
+Without Ollama, scoring is unaffected and investigations end as `FAILED_LLM_UNAVAILABLE`. Without a case store,
+the similar-cases tool reports it as unavailable. Nothing falls back to made-up scores or demo rows.
 
-### 4. Quick test
+## Endpoints
+
+`GET /health` · `POST /api/v1/analyze` · `POST /api/v1/analyze/batch` · `GET /api/v1/investigations/{tx_id}` ·
+`GET /api/v1/rules` · `POST /api/v1/feedback` · `GET /api/v1/recent-transactions` · `GET /api/v1/stats`
 
 ```bash
-# Single transaction analysis
-curl -X POST "http://localhost:8000/api/v1/analyze" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "transaction_id": "TXN_001",
-    "user_id": "USER_001",
-    "transaction_amount": 1500.0,
-    "transaction_type": "Online",
-    "timestamp": "2025-01-15T10:30:00",
-    "account_balance": 2000.0,
-    "device_type": "Mobile",
-    "location": "New York",
-    "merchant_category": "Electronics",
-    "ip_address_flag": 0,
-    "previous_fraudulent_activity": 0,
-    "daily_transaction_count": 3,
-    "avg_transaction_amount_7d": 250.0,
-    "failed_transaction_count_7d": 1,
-    "card_type": "Visa",
-    "card_age": 365,
-    "transaction_distance": 0.0,
-    "authentication_method": "Biometric",
-    "risk_score": 0.3,
-    "is_weekend": 0
-  }'
+curl -X POST localhost:8000/api/v1/analyze -H 'Content-Type: application/json' -d '{
+  "transaction_id": "TXN_001", "user_id": "USER_1834", "transaction_amount": 250.0, "transaction_type": "Online",
+  "timestamp": "2024-01-15T14:30:00", "account_balance": 5000.0, "device_type": "Mobile", "location": "Tokyo",
+  "merchant_category": "Electronics", "ip_address_flag": 1, "previous_fraudulent_activity": 0,
+  "daily_transaction_count": 4, "avg_transaction_amount_7d": 120.0, "failed_transaction_count_7d": 4,
+  "card_type": "Visa", "card_age": 12, "transaction_distance": 850.0, "authentication_method": "Password"}'
 ```
 
-## Running Tests
+## About the dataset and the metrics
 
-```bash
-python test_system.py
-```
-
-## Configuration
-
-Edit `config.py` or set environment variables:
-
-```bash
-# Change model (default: gemma2:2b)
-export LLM_MODEL="qwen2.5:3b"
-
-# Change Ollama endpoint
-export OLLAMA_BASE_URL="http://localhost:11434/v1"
-```
-
-No `.env` file or API key needed — everything runs locally.
+`synthetic_fraud_dataset.csv` (50k rows, 32 % fraud) has a deterministic label:
+`fraud = failed_transaction_count_7d == 4 OR risk_score > 0.85`. `risk_score` is therefore excluded as leakage, and
+every other column carries no signal. On the Nov–Dec test split the model gets PR-AUC 0.78 / ROC-AUC 0.82 with
+precision 1.0, recall 0.63, FPR 0.0, exactly matching the `failed_7d == 4` baseline. Treat these as a pipeline check,
+not a real-world estimate. Details and the full schema are in `CLAUDE.md`.

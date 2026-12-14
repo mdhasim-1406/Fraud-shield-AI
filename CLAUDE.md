@@ -101,8 +101,9 @@ Shared-device, shared-IP or shared-card rings are **not** derivable; code must s
 | `features/pipeline.py` | shared online/offline feature builder (same code path for train and serve) |
 | `models/anomaly.py`, `models/train.py`, `models/scorer.py` | IsolationForest, LightGBM training + report, online scorer + SHAP + decision |
 | `rag/case_store.py` | MiniLM + FAISS (cosine) + aligned metadata + manifest checksum |
-| `copilot/agent.py` | async investigation harness, job store, rule drafting |
-| `main.py`, `simulation_manager.py`, `dashboard.py` | API, simulator (HTTP client only), Gradio UI |
+| `copilot/agent.py`, `copilot/feedback.py` | async investigation harness, job store, rule drafting; analyst feedback + rule promotion |
+| `main.py`, `simulation_manager.py`, `dashboard.py` | API (`create_app` factory), simulator (HTTP client only), Gradio UI |
+| `tests/` | pytest suite; `conftest.py` trains a 20 % sample model once per session and mocks Ollama/MiniLM |
 | `scripts/audit_and_prepare.py` | dataset validation, temporal split, leakage checks |
 | `artifacts/` | trained model, reports, feedback log, FAISS store (gitignored) |
 
@@ -120,6 +121,10 @@ python dashboard.py                           # Gradio :7860 (API_BASE_URL, DASH
 
 Ollama (`OLLAMA_BASE_URL`, default `http://localhost:11434`; `OLLAMA_MODEL`, default `gemma2:2b`) is only
 needed by L4. Without it, investigations end as `FAILED_LLM_UNAVAILABLE` and scoring is unaffected.
+
+Verified baseline (full train, Nov–Dec 2023 test split): PR-AUC 0.7786, ROC-AUC 0.8212; at every threshold
+precision 1.0, recall 0.6348, FPR 0.0, which is identical to the `failed_transaction_count_7d == 4` baseline. Serving
+p50 latency 15–20 ms per transaction, measured in-process and over HTTP.
 
 ## Quality gates
 
