@@ -1,0 +1,152 @@
+"""Layer 4 RAG: MiniLM embeddings + FAISS cosine index persisted together with aligned case metadata.
+
+Files in the store dir: index.faiss, cases.json, manifest.json (count, dim, encoder, sha256 of both files).
+load() refuses any store whose files disagree, so a restart can never misalign or duplicate vector IDs.
+Usage: python -m rag.case_store [--limit N]   (builds from training-split fraud cases; needs the HF model or cache)
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Protocol
+
+import faiss
+import numpy as np
+
+MANIFEST_VERSION = 1
+
+
+class CaseStoreError(RuntimeError):
+    pass
+
+
+class Encoder(Protocol):
+    name: str
+    dim: int
+
+    def encode(self, texts: List[str]) -> np.ndarray: ...
+
+
+class MiniLMEncoder:
+    """sentence-transformers all-MiniLM-L6-v2 (384-dim). Loads lazily; raises if the model cannot be loaded."""
+
+    def __init__(self, model_name: str = "sentence-transformers/all-MiniLM-L6-v2"):
+        from sentence_transformers import SentenceTransformer  # heavy import kept off the sync scoring path
+        self.name = model_name
+        self.model = SentenceTransformer(model_name)
+        self.dim = int(self.model.get_sentence_embedding_dimension())
+
+    def encode(self, texts: List[str]) -> np.ndarray:
+        return self.model.encode(texts, normalize_embeddings=True, convert_to_numpy=True, batch_size=64).astype("float32")
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _normalize(vectors: np.ndarray) -> np.ndarray:
+    vectors = np.asarray(vectors, dtype="float32")
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    if (norms == 0).any():
+        raise CaseStoreError("encoder returned a zero vector")
+    return vectors / norms
+
+
+class CaseStore:
+    def __init__(self, directory: Path, encoder: Encoder, index: faiss.Index, cases: List[Dict[str, Any]]):
+        self.dir, self.encoder, self.index, self.cases = Path(directory), encoder, index, cases
+        self._ids = {c["case_id"] for c in cases}
+
+    # ---- lifecycle
+    @classmethod
+    def create(cls, directory: Path, encoder: Encoder, cases: List[Dict[str, Any]]) -> "CaseStore":
+        store = cls(directory, encoder, faiss.IndexFlatIP(encoder.dim), [])
+        store.add(cases)
+        if not cases:
+            store._persist()
+        return store
+
+    @classmethod
+    def load(cls, directory: Path, encoder: Encoder) -> "CaseStore":
+        d = Path(directory)
+        paths = {n: d / n for n in ("index.faiss", "cases.json", "manifest.json")}
+        missing = [n for n, p in paths.items() if not p.exists()]
+        if missing:
+            raise CaseStoreError(f"case store at {d} is missing {missing}; run: python -m rag.case_store")
+        m = json.loads(paths["manifest.json"].read_text())
+        problems = []
+        if m.get("encoder") != encoder.name or m.get("dim") != encoder.dim:
+            problems.append(f"built with {m.get('encoder')}/{m.get('dim')}, loading with {encoder.name}/{encoder.dim}")
+        if _sha(paths["index.faiss"]) != m.get("index_sha256") or _sha(paths["cases.json"]) != m.get("cases_sha256"):
+            problems.append("checksum mismatch (partial write or manual edit)")
+        index = faiss.read_index(str(paths["index.faiss"]))
+        cases = json.loads(paths["cases.json"].read_text())
+        if not (index.ntotal == len(cases) == m.get("count")):
+            problems.append(f"index has {index.ntotal} vectors, metadata {len(cases)}, manifest {m.get('count')}")
+        if problems:
+            raise CaseStoreError("refusing to load case store: " + "; ".join(problems))
+        return cls(d, encoder, index, cases)
+
+    def _persist(self) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        tmp_index, tmp_cases = self.dir / "index.faiss.tmp", self.dir / "cases.json.tmp"
+        faiss.write_index(self.index, str(tmp_index))
+        tmp_cases.write_text(json.dumps(self.cases))
+        manifest = {"version": MANIFEST_VERSION, "count": len(self.cases), "dim": self.encoder.dim,
+                    "encoder": self.encoder.name, "index_sha256": _sha(tmp_index), "cases_sha256": _sha(tmp_cases)}
+        tmp_manifest = self.dir / "manifest.json.tmp"
+        tmp_manifest.write_text(json.dumps(manifest, indent=2))
+        os.replace(tmp_index, self.dir / "index.faiss")
+        os.replace(tmp_cases, self.dir / "cases.json")
+        os.replace(tmp_manifest, self.dir / "manifest.json")  # last: a crash before this fails the checksum on load
+
+    # ---- operations
+    def add(self, cases: List[Dict[str, Any]]) -> int:
+        """Add cases not already present (by case_id). Returns how many were added."""
+        new = []
+        for c in cases:
+            if c["case_id"] not in self._ids and "text" in c:
+                new.append(c)
+                self._ids.add(c["case_id"])
+        if not new:
+            return 0
+        self.index.add(_normalize(self.encoder.encode([c["text"] for c in new])))
+        self.cases.extend(new)
+        self._persist()
+        return len(new)
+
+    def search(self, text: str, top_k: int = 3) -> List[Dict[str, Any]]:
+        if self.index.ntotal == 0:
+            return []
+        scores, ids = self.index.search(_normalize(self.encoder.encode([text])), min(top_k, self.index.ntotal))
+        return [{**self.cases[i], "similarity": round(float(min(max(s, 0.0), 1.0)), 4)}
+                for s, i in zip(scores[0], ids[0]) if i >= 0]
+
+    def __len__(self) -> int:
+        return len(self.cases)
+
+
+def case_from_event(event, label: int, source: str) -> Dict[str, Any]:
+    outcome = "confirmed fraud" if label else "legitimate"
+    return {"case_id": f"{source}:{event.transaction_id}", "transaction_id": event.transaction_id, "label": int(label),
+            "source": source, "text": f"{event.to_context_text()} Outcome: {outcome}.",
+            "amount": event.transaction_amount, "merchant_category": event.merchant_category,
+            "location": event.location, "failed_transaction_count_7d": event.failed_transaction_count_7d}
+
+
+def main(argv=None) -> None:
+    from config import settings
+    from schema import TransactionEvent, load_dataset, split_labels
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--limit", type=int, default=2000, help="max training fraud cases to embed")
+    args = ap.parse_args(argv)
+    df = load_dataset(settings.DATASET_PATH)
+    frauds = df[(split_labels(df["timestamp"]) == "train") & (df["fraud_label"] == 1)].head(args.limit)
+    cases = [case_from_event(TransactionEvent.model_validate(r), 1, "history") for r in frauds.to_dict("records")]
+    store = CaseStore.create(settings.CASE_STORE_DIR, MiniLMEncoder(settings.EMBEDDING_MODEL), cases)
+    print(f"case store built: {len(store)} cases at {settings.CASE_STORE_DIR}")
+
+
+if __name__ == "__main__":
+    main()
