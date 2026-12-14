@@ -13,6 +13,22 @@ from dataclasses import dataclass
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# API payloads use snake_case; context and anomaly code reads dataset column names.
+API_TO_DATASET_COLUMNS = {
+    'transaction_id': 'Transaction_ID', 'user_id': 'User_ID', 'transaction_amount': 'Transaction_Amount',
+    'transaction_type': 'Transaction_Type', 'timestamp': 'Timestamp', 'account_balance': 'Account_Balance',
+    'device_type': 'Device_Type', 'location': 'Location', 'merchant_category': 'Merchant_Category',
+    'ip_address_flag': 'IP_Address_Flag', 'previous_fraudulent_activity': 'Previous_Fraudulent_Activity',
+    'daily_transaction_count': 'Daily_Transaction_Count', 'avg_transaction_amount_7d': 'Avg_Transaction_Amount_7d',
+    'failed_transaction_count_7d': 'Failed_Transaction_Count_7d', 'card_type': 'Card_Type', 'card_age': 'Card_Age',
+    'transaction_distance': 'Transaction_Distance', 'authentication_method': 'Authentication_Method',
+    'risk_score': 'Risk_Score', 'is_weekend': 'Is_Weekend', 'fraud_label': 'Fraud_Label',
+}
+
+def api_to_dataset_row(transaction: Dict[str, Any]) -> Dict[str, Any]:
+    """Rename API snake_case keys to dataset column names; unknown keys pass through."""
+    return {API_TO_DATASET_COLUMNS.get(k, k): v for k, v in transaction.items()}
+
 @dataclass
 class SentimentResult:
     """Structured sentiment analysis result"""

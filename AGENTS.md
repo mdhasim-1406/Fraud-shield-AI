@@ -49,7 +49,7 @@ There is no CI, linter or formatter configured. Match the surrounding style (4 s
 
 ## Known bugs (verified in code — fix deliberately, do not trip over them)
 
-0. **Critical, verified:** `/api/v1/analyze`, `/api/v1/batch`, the simulator and the dashboard send snake_case keys (`transaction_amount`, `user_id`), but `finbert_analyzer.build_financial_context` and `detect_behavioral_anomalies` read CamelCase keys (`Transaction_Amount`, `User_ID`). So the context text sent to the LLM and used for RAG hashing is `User Unknown ... for $0.00 ...`, and FinBERT anomaly checks see zeros. The LLM never sees the real transaction on the live API path. Fix by normalising keys in one place before analysis.
+0. **Fixed (was critical):** the API payload is snake_case, but FinBERT context and anomaly code read dataset column names, so the LLM once saw `$0.00 Unknown`. `main.py` now converts keys with `finbert_analyzer.api_to_dataset_row` before analysis (analyze and batch). Regression: `tests/test_key_mapping.py`. Any new FinBERT caller must go through that helper.
 1. `deepseek_detector.py:325,333` use `np`, but numpy is only imported inside `__main__`. The self-consistency path (high-value transactions, amount > 1000) raises `NameError`, which `analyze_transaction` swallows, so those transactions get the 0.5/REVIEW error result.
 2. `test_system.py:21` imports `DeepSeekFraudDetector` and `analyze_fraud_with_deepseek`, which no longer exist (renamed to `OllamaFraudDetector` and `analyze_fraud_locally`). Its LLM tests still key off `OPENROUTER_API_KEY`.
 3. `main.py:251,406` use an MD5 hash as the RAG "embedding" instead of the MiniLM model, so similarity results are meaningless.

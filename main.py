@@ -18,7 +18,7 @@ import pandas as pd
 
 # Import our modules
 from data_loader import TransactionDataLoader, load_transaction_data
-from finbert_analyzer import FinBERTAnalyzer, analyze_financial_sentiment
+from finbert_analyzer import FinBERTAnalyzer, analyze_financial_sentiment, api_to_dataset_row
 from deepseek_detector import OllamaFraudDetector, analyze_fraud_locally
 from rag_system import FraudKnowledgeBase, retrieve_similar_frauds
 from config import config
@@ -240,7 +240,7 @@ async def analyze_transaction(transaction: Transaction, models=Depends(get_model
         logger.info(f"Analyzing transaction {transaction.transaction_id}")
 
         # Convert Pydantic model to dict for processing
-        transaction_dict = transaction.dict()
+        transaction_dict = api_to_dataset_row(transaction.dict())
 
         # Step 1: FinBERT sentiment analysis
         finbert_result = models["finbert_analyzer"].analyze_transaction_sentiment(transaction_dict)
@@ -397,7 +397,7 @@ async def analyze_batch(request: BatchAnalysisRequest, models=Depends(get_models
             # In production, consider using asyncio.to_thread() or proper async clients
 
             # Convert to dict and analyze
-            trans_dict = trans.dict()
+            trans_dict = api_to_dataset_row(trans.dict())
             finbert_result = models["finbert_analyzer"].analyze_transaction_sentiment(trans_dict)
 
             # Generate embedding and get similar cases
