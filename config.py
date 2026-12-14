@@ -1,71 +1,40 @@
-"""
-Configuration management for Fraud Detection System — Local Only
-"""
+"""Environment-driven settings. Decision thresholds and rules live in rules/rules.yaml, not here."""
 import os
-from typing import Optional
+from pathlib import Path
+
 from dotenv import load_dotenv
 
-# Load environment variables
 load_dotenv()
+
+ROOT = Path(__file__).resolve().parent
+
+
+def _env_bool(name: str, default: str) -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes")
 
 
 class Settings:
-    """Application settings — all local, no external API dependencies"""
+    DATASET_PATH = Path(os.getenv("DATASET_PATH", ROOT / "synthetic_fraud_dataset.csv"))
+    ARTIFACTS_DIR = Path(os.getenv("ARTIFACTS_DIR", ROOT / "artifacts"))
+    RULES_PATH = Path(os.getenv("RULES_PATH", ROOT / "rules" / "rules.yaml"))
+    PROPOSALS_PATH = Path(os.getenv("PROPOSALS_PATH", ROOT / "artifacts" / "rule_proposals.json"))
+    CASE_STORE_DIR = Path(os.getenv("CASE_STORE_DIR", ROOT / "artifacts" / "case_store"))
+    EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 
-    # Ollama Configuration
-    OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-    LLM_MODEL: str = os.getenv("LLM_MODEL", "gemma2:2b")
+    OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", os.getenv("LLM_MODEL", "gemma2:2b"))
+    OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
 
-    # API Settings
-    API_TIMEOUT: int = int(os.getenv("API_TIMEOUT", "60"))
-    MAX_RETRIES: int = int(os.getenv("MAX_RETRIES", "2"))
-    BATCH_SIZE: int = int(os.getenv("BATCH_SIZE", "10"))
+    HOST = os.getenv("HOST", "127.0.0.1")
+    PORT = int(os.getenv("PORT", "8000"))
+    DEBUG = _env_bool("DEBUG", "false")
+    LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
+    CORS_ORIGINS = [o.strip() for o in os.getenv(
+        "CORS_ORIGINS", "http://localhost:7860,http://127.0.0.1:7860").split(",") if o.strip()]
 
-    # Server Configuration
-    HOST: str = os.getenv("HOST", "0.0.0.0")
-    PORT: int = int(os.getenv("PORT", "8000"))
-    DEBUG: bool = os.getenv("DEBUG", "True").lower() == "true"
-
-    # Logging Configuration
-    LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
-    LOG_FILE: str = os.getenv("LOG_FILE", "logs/fraud_detection.log")
-
-    # Data Configuration
-    DATASET_PATH: str = "synthetic_fraud_dataset.csv"
-    LOGS_DIR: str = "logs"
-
-    # Model Parameters
-    FINBERT_MODEL: str = "ProsusAI/finbert"
-    EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"
-    FAISS_INDEX_PATH: str = "models/fraud_index.faiss"
-
-    # Thresholds
-    HIGH_VALUE_THRESHOLD: float = 1000.0
-    SELF_CONSISTENCY_THRESHOLD: float = 0.8
-    MIN_CONFIDENCE_THRESHOLD: float = 0.6
-
-    # RAG Configuration
-    TOP_K_SIMILAR: int = 3
-    EMBEDDING_DIMENSION: int = 384
+    API_BASE_URL = os.getenv("API_BASE_URL", f"http://localhost:{PORT}")
+    SIMULATOR_ENABLED = _env_bool("SIMULATOR_ENABLED", "true")
+    SIMULATOR_INTERVAL = float(os.getenv("SIMULATOR_INTERVAL", "3"))
 
 
-class Config:
-    """Global configuration instance"""
-    settings = Settings()
-
-    @classmethod
-    def get_settings(cls) -> Settings:
-        """Get application settings"""
-        return cls.settings
-
-    @classmethod
-    def validate_config(cls) -> bool:
-        """
-        Validate configuration.
-        No API keys required — purely local operation.
-        """
-        return True
-
-
-# Global configuration instance
-config = Config()
+settings = Settings()

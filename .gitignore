@@ -9,7 +9,7 @@ env/
 ENV/
 
 # Models (large files)
-models/
+artifacts/
 *.faiss
 
 # Python
