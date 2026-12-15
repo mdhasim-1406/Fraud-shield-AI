@@ -66,19 +66,23 @@ def _check(node: ast.AST, allowed: Set[str], names: Set[str]) -> None:
 
 
 def _eval(node: ast.AST, ctx: Dict[str, Any]) -> Any:
-    if isinstance(node, ast.BoolOp):
+    if isinstance(node, ast.BoolOp):  # three-valued: None = unknown (missing data), so `not` never turns it into a match
+        vals = [_eval(v, ctx) for v in node.values]
+        known = [bool(v) for v in vals if v is not None]
         if isinstance(node.op, ast.And):
-            return all(_eval(v, ctx) for v in node.values)
-        return any(_eval(v, ctx) for v in node.values)
+            return False if False in known else (None if len(known) < len(vals) else True)
+        return True if True in known else (None if len(known) < len(vals) else False)
     if isinstance(node, ast.UnaryOp):
         val = _eval(node.operand, ctx)
+        if val is None:
+            return None
         return (not val) if isinstance(node.op, ast.Not) else -val
     if isinstance(node, ast.Compare):
         left = _eval(node.left, ctx)
         for op, comp in zip(node.ops, node.comparators):
             right = _eval(comp, ctx)
-            if left is None or right is None:  # missing optional values never match (SQL-style)
-                return False
+            if left is None or right is None:  # missing optional values are unknown, never a match (SQL-style)
+                return None
             if not _CMP[type(op)](left, right):
                 return False
             left = right
@@ -108,7 +112,17 @@ class Condition:
     tree: ast.Expression
 
     def __call__(self, ctx: Dict[str, Any]) -> bool:
-        return bool(_eval(self.tree.body, ctx))
+        result = _eval(self.tree.body, ctx)
+        return False if result is None else bool(result)
+
+
+def _anomaly_only(node: ast.AST) -> bool:
+    """True when the condition can fire from anomaly_score alone (e.g. `anomaly_score > 0.8 or amount > 1e12`)."""
+    if isinstance(node, ast.BoolOp):
+        parts = [_anomaly_only(v) for v in node.values]
+        return all(parts) if isinstance(node.op, ast.And) else any(parts)
+    names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+    return names == {"anomaly_score"}
 
 
 def compile_condition(source: str, allowed: Optional[Set[str]] = None) -> Condition:
@@ -139,7 +153,7 @@ class RuleSpec(BaseModel):
     def compiled(self, allowed: Set[str]) -> Condition:
         cond = compile_condition(self.condition, allowed)
         # CLAUDE.md rule 4: the anomaly score is a model feature, never a standalone live blocker.
-        if self.mode == "ACTIVE" and self.action != "ALLOW" and cond.names == {"anomaly_score"}:
+        if self.mode == "ACTIVE" and self.action != "ALLOW" and "anomaly_score" in cond.names and _anomaly_only(cond.tree.body):
             raise RuleSyntaxError(f"rule {self.id}: an ACTIVE rule may not act on anomaly_score alone")
         return cond
 
@@ -227,7 +241,11 @@ class RuleEngine:
 
     def maybe_reload(self) -> bool:
         """Reload when the file changed. A bad edit keeps the last good rules and is reported, not hidden."""
-        mtime = self.path.stat().st_mtime_ns
+        try:
+            mtime = self.path.stat().st_mtime_ns
+        except OSError as e:  # file deleted/renamed: keep serving the last good rules and say so
+            self.last_reload_error = f"{type(e).__name__}: {e}"
+            return False
         if mtime == self._mtime:
             return False
         self._mtime = mtime

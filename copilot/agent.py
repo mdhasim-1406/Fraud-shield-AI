@@ -268,7 +268,10 @@ class CopilotAgent:
             return self._update(inv, status="FAILED_TOOL_ERROR", error=f"{type(e).__name__}: {e}")
         inv = self._update(inv, tool_outputs=outputs)
         if self.backend == "deterministic":
-            report = template_report(inv.decision, outputs)
+            try:
+                report = template_report(inv.decision, outputs)
+            except Exception as e:  # noqa: BLE001 - explicit failed status instead of a job stuck in RUNNING
+                return self._update(inv, status="FAILED_TOOL_ERROR", error=f"template_report: {type(e).__name__}: {e}")
             return self._finish(inv, tx_id, report)
         async with self._sem:
             return await self._ask_ollama(inv, tx_id, outputs)

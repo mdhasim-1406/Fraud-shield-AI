@@ -82,10 +82,10 @@ class TransactionSimulator:
         try:
             resp = await client.post(self.url, json=event)
             resp.raise_for_status()
-        except httpx.HTTPError as e:
+            result = resp.json()
+        except (httpx.HTTPError, ValueError) as e:
             logger.error("simulator: API call failed for %s: %s", event["transaction_id"], e)
             return None
-        result = resp.json()
         self.sent += 1
         logger.info("simulator: %s %s p=%.3f %.1fms", result["transaction_id"], result["decision"],
                     result["probability"], result["latency_ms"])
@@ -96,8 +96,11 @@ class TransactionSimulator:
             cycle = 0
             while max_cycles is None or cycle < max_cycles:
                 await asyncio.sleep(self.interval)
-                for event in self.next_events():
-                    await self.send(client, event)
+                try:
+                    for event in self.next_events():
+                        await self.send(client, event)
+                except Exception:  # noqa: BLE001 - one bad cycle must not kill the stream; the error is logged loudly
+                    logger.exception("simulator: cycle failed")
                 cycle += 1
 
 

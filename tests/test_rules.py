@@ -147,3 +147,22 @@ def test_shipped_rules_file_is_valid_and_backtests_on_dataset():
     df = load_dataset(settings.DATASET_PATH).head(5000)
     res = backtest_rule(next(s for s in eng.specs if s.id == "R001"), df)
     assert res["precision"] == 1.0  # R001 encodes half of the synthetic label generator (see CLAUDE.md)
+
+
+def test_anomaly_guard_catches_or_bypass_but_allows_real_conjunction():
+    allowed = {"anomaly_score", "transaction_amount"}
+    with pytest.raises(RuleSyntaxError):
+        RuleSpec(**rule(condition="anomaly_score > 0.8 or transaction_amount > 1e12")).compiled(allowed)
+    RuleSpec(**rule(condition="anomaly_score > 0.8 and transaction_amount > 1000")).compiled(allowed)
+
+
+def test_negation_over_missing_data_does_not_match():
+    assert not compile_condition("not risk_score > 0.5")(CTX)  # risk_score is None: unknown, not a match
+    assert not compile_condition("not (risk_score > 0.5 and card_age < 30)")(CTX)
+    assert compile_condition("not risk_score > 0.5 or card_age < 30")(CTX)  # a known True still wins
+
+
+def test_deleted_rules_file_keeps_last_good_rules(tmp_path):
+    eng = engine_for(tmp_path, [rule()])
+    eng.path.unlink()
+    assert eng.evaluate(CTX).action == "BLOCK" and "FileNotFoundError" in eng.last_reload_error

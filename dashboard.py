@@ -235,4 +235,4 @@ def create_ui() -> gr.Blocks:
 
 
 if __name__ == "__main__":
-    create_ui().launch(server_name="0.0.0.0", server_port=DASHBOARD_PORT)
+    create_ui().launch(server_name=os.getenv("DASHBOARD_HOST", "127.0.0.1"), server_port=DASHBOARD_PORT)  # no auth: keep local

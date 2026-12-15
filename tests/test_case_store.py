@@ -118,3 +118,19 @@ def test_backend_validation_and_too_few_cases(tmp_path):
         make_encoder("openai")
     with pytest.raises(CaseStoreError):
         CaseStore.create(tmp_path, make_encoder("tfidf"), tfidf_cases(2))
+
+
+def test_failed_encode_does_not_poison_case_ids(tmp_path):
+    class Flaky(FakeEncoder):
+        fail = False
+        def encode(self, texts):
+            if self.fail:
+                raise RuntimeError("encoder down")
+            return super().encode(texts)
+    enc = Flaky()
+    store = CaseStore.create(tmp_path, enc, cases(3))
+    enc.fail = True
+    with pytest.raises(RuntimeError):
+        store.add(cases(1, offset=10))
+    enc.fail = False
+    assert store.add(cases(1, offset=10)) == 1 and len(store) == store.index.ntotal == 4

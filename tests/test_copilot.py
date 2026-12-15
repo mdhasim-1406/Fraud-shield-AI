@@ -219,3 +219,30 @@ def test_max_concurrent_bounds_parallel_ollama_calls(env):
 
     out = aio.run(go())
     assert all(i.status == "COMPLETED" for i in out) and state["peak"] == 2
+
+
+def test_template_failure_is_explicit_not_stuck_running(env):
+    env["scored"].put("TX_E", {**env["scored"].get("TX_F"), "transaction_id": "TX_E", "shap_top": []})
+    agent = CopilotAgent(env["tools"], "http://ollama", "m", backend="deterministic")
+    agent.enqueue("TX_E", "REVIEW")
+    inv = asyncio.run(agent.investigate("TX_E"))
+    assert inv.status == "FAILED_TOOL_ERROR" and "template_report" in inv.error
+
+
+def test_concurrent_promotion_adds_rule_once(env):
+    import threading
+    agent = CopilotAgent(env["tools"], "http://ollama", "m", transport=ollama([json.dumps(GOOD)], []))
+    pid = run(agent).proposal_id
+    svc = feedback_service(env, [])
+    outcomes = []
+
+    def go():
+        try:
+            svc.submit(FeedbackRequest(transaction_id="TX_F", analyst="a", promote_proposal_id=pid))
+            outcomes.append("ok")
+        except FeedbackError as e:
+            outcomes.append(e.status)
+    threads = [threading.Thread(target=go) for _ in range(4)]
+    [t.start() for t in threads]; [t.join() for t in threads]
+    ids = [r["id"] for r in yaml.safe_load(env["rules_path"].read_text())["rules"]]
+    assert ids.count(pid) == 1 and outcomes.count("ok") == 1 and outcomes.count(409) == 3

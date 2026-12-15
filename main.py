@@ -214,7 +214,7 @@ def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = 
     @app.get("/api/v1/stats")
     def stats():
         s = fs()
-        lat = [r["latency_ms"] for r in (s.scored.get(t) for t in s.recent) if r]
+        lat = [r["latency_ms"] for r in (s.scored.get(t) for t in list(s.recent)) if r]
         inv = Counter(i.status for i in s.copilot.jobs.values())
         return {
             "total_scored": sum(s.counts[d] for d in ("ALLOW", "STEP_UP", "REVIEW", "BLOCK")),

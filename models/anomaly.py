@@ -23,7 +23,7 @@ class AnomalyModel:
     def transform(self, frame: pd.DataFrame) -> np.ndarray:
         """Normalized score in [0, 1]; higher is more anomalous."""
         raw = -self.forest.score_samples(frame[ANOMALY_INPUTS].to_numpy(dtype=float))
-        return np.clip((raw - self.lo) / (self.hi - self.lo), 0.0, 1.0)
+        return np.clip((raw - self.lo) / max(self.hi - self.lo, 1e-9), 0.0, 1.0)
 
     def save(self, path) -> None:
         joblib.dump(self, path)

@@ -34,6 +34,7 @@ class FeedbackService:
         self.log_path, self.scored, self.proposals, self.rules_path = Path(log_path), scored, proposals, Path(rules_path)
         self.allowed, self.on_label, self.case_store_getter = allowed_fields, on_label, case_store_getter
         self._lock = threading.Lock()
+        self._promote_lock = threading.Lock()  # one promotion at a time: no duplicate rule ids from double clicks
 
     def submit(self, req: FeedbackRequest) -> Dict[str, Any]:
         if req.label is None and req.promote_proposal_id is None:
@@ -45,15 +46,16 @@ class FeedbackService:
                                "case_store_updated": False}
 
         if req.promote_proposal_id is not None:
-            proposal = self.proposals.get(req.promote_proposal_id)
-            if proposal is None:
-                raise FeedbackError(404, f"proposal {req.promote_proposal_id} not found")
-            if proposal["status"] != "DRAFT":
-                raise FeedbackError(409, f"proposal {req.promote_proposal_id} is already {proposal['status']}")
-            spec = RuleSpec.model_validate({**proposal["rule"], "mode": "SHADOW", "owner": f"analyst:{req.analyst}"})
-            append_rule(self.rules_path, spec, self.allowed)  # validates the whole file before an atomic replace
-            self.proposals.mark(spec.id, "PROMOTED")
-            out["promoted_rule_id"] = spec.id
+            with self._promote_lock:
+                proposal = self.proposals.get(req.promote_proposal_id)
+                if proposal is None:
+                    raise FeedbackError(404, f"proposal {req.promote_proposal_id} not found")
+                if proposal["status"] != "DRAFT":
+                    raise FeedbackError(409, f"proposal {req.promote_proposal_id} is already {proposal['status']}")
+                spec = RuleSpec.model_validate({**proposal["rule"], "mode": "SHADOW", "owner": f"analyst:{req.analyst}"})
+                append_rule(self.rules_path, spec, self.allowed)  # validates the whole file before an atomic replace
+                self.proposals.mark(spec.id, "PROMOTED")
+                out["promoted_rule_id"] = spec.id
 
         if req.label is not None:
             event = TransactionEvent.model_validate(result["event"])

@@ -163,14 +163,15 @@ class CaseStore:
     # ---- operations
     def add(self, cases: List[Dict[str, Any]]) -> int:
         """Add cases not already present (by case_id). Returns how many were added."""
-        new = []
+        seen, new = set(self._ids), []
         for c in cases:
-            if c["case_id"] not in self._ids and "text" in c:
+            if c["case_id"] not in seen and "text" in c:
                 new.append(c)
-                self._ids.add(c["case_id"])
+                seen.add(c["case_id"])
         if not new:
             return 0
         self.index.add(_normalize(self.encoder.encode([c["text"] for c in new])))
+        self._ids = seen  # only after the vectors are in the index
         self.cases.extend(new)
         self._persist()
         return len(new)
