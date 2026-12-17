@@ -37,3 +37,27 @@ rules:
   owner: fraud-analytics
   expires_at: '2027-06-30'
   priority: 40
+- id: R005
+  name: Recent burst above the user's prior mean
+  condition: user_prior_tx_count >= 3 and vel_count_10m >= 2 and amount_to_user_mean > 2
+  action: STEP_UP
+  mode: SHADOW
+  owner: fraud-analytics
+  expires_at: '2027-06-30'
+  priority: 45
+- id: R006
+  name: New device linked to multiple other users in a day
+  condition: entity_new_device == 1 and entity_device_other_users_24h >= 2
+  action: REVIEW
+  mode: SHADOW
+  owner: fraud-analytics
+  expires_at: '2027-06-30'
+  priority: 45
+- id: R007
+  name: Multiple confirmed accounts share a device, recipient or payment token
+  condition: entity_device_confirmed_users >= 2 or entity_recipient_confirmed_users >= 2 or entity_payment_confirmed_users >= 2
+  action: REVIEW
+  mode: SHADOW
+  owner: fraud-analytics
+  expires_at: '2027-06-30'
+  priority: 50

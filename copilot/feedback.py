@@ -50,6 +50,8 @@ class FeedbackService:
                 proposal = self.proposals.get(req.promote_proposal_id)
                 if proposal is None:
                     raise FeedbackError(404, f"proposal {req.promote_proposal_id} not found")
+                if proposal["source_transaction_id"] != req.transaction_id:
+                    raise FeedbackError(409, "proposal belongs to another transaction")
                 if proposal["status"] != "DRAFT":
                     raise FeedbackError(409, f"proposal {req.promote_proposal_id} is already {proposal['status']}")
                 spec = RuleSpec.model_validate({**proposal["rule"], "mode": "SHADOW", "owner": f"analyst:{req.analyst}"})
@@ -57,19 +59,24 @@ class FeedbackService:
                 self.proposals.mark(spec.id, "PROMOTED")
                 out["promoted_rule_id"] = spec.id
 
+        with self._lock:
+            return self._record(req, result, out)
+
+    def _record(self, req, result, out):
         if req.label is not None:
             event = TransactionEvent.model_validate(result["event"])
             label = int(req.label == "CONFIRMED_FRAUD")
             self.on_label(event, label)
             store = self.case_store_getter()
+            if store is not None and not label:
+                out["case_store_updated"] = store.retract(f"feedback:{event.transaction_id}")
             if store is not None and label == 1:
                 from rag.case_store import case_from_event
                 out["case_store_updated"] = store.add([case_from_event(event, 1, "feedback")]) > 0
 
         entry = {"at": datetime.now(timezone.utc).isoformat(), **req.model_dump(), "decision": result["decision"],
                  "probability": result["probability"], **{k: out[k] for k in ("promoted_rule_id", "case_store_updated")}}
-        with self._lock:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.log_path.open("a") as f:
-                f.write(json.dumps(entry) + "\n")
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.log_path.open("a") as f:
+            f.write(json.dumps(entry) + "\n")
         return out

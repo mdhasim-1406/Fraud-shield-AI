@@ -115,7 +115,7 @@ def test_tfidf_encoder_file_tamper_is_refused(tmp_path):
 def test_backend_validation_and_too_few_cases(tmp_path):
     from rag.case_store import make_encoder
     with pytest.raises(ValueError):
-        make_encoder("openai")
+        make_encoder("unsupported")
     with pytest.raises(CaseStoreError):
         CaseStore.create(tmp_path, make_encoder("tfidf"), tfidf_cases(2))
 

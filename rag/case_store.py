@@ -8,6 +8,8 @@ import argparse
 import hashlib
 import json
 import os
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol
 
@@ -100,6 +102,7 @@ class CaseStore:
     def __init__(self, directory: Path, encoder: Encoder, index: faiss.Index, cases: List[Dict[str, Any]]):
         self.dir, self.encoder, self.index, self.cases = Path(directory), encoder, index, cases
         self._ids = {c["case_id"] for c in cases}
+        self._lock = threading.Lock()
 
     # ---- lifecycle
     @classmethod
@@ -163,25 +166,39 @@ class CaseStore:
     # ---- operations
     def add(self, cases: List[Dict[str, Any]]) -> int:
         """Add cases not already present (by case_id). Returns how many were added."""
-        seen, new = set(self._ids), []
-        for c in cases:
-            if c["case_id"] not in seen and "text" in c:
-                new.append(c)
-                seen.add(c["case_id"])
-        if not new:
-            return 0
-        self.index.add(_normalize(self.encoder.encode([c["text"] for c in new])))
-        self._ids = seen  # only after the vectors are in the index
-        self.cases.extend(new)
-        self._persist()
-        return len(new)
+        with self._lock:
+            seen, new = set(self._ids), []
+            for c in cases:
+                if c["case_id"] not in seen and "text" in c:
+                    new.append(c)
+                    seen.add(c["case_id"])
+            if not new:
+                return 0
+            self.index.add(_normalize(self.encoder.encode([c["text"] for c in new])))
+            self._ids = seen  # only after the vectors are in the index
+            self.cases.extend(new)
+            self._persist()
+            return len(new)
+
+    def retract(self, case_id: str) -> bool:
+        """Remove a corrected positive from both IndexFlatIP and its aligned metadata."""
+        with self._lock:
+            if case_id not in self._ids:
+                return False
+            idx = next(i for i, row in enumerate(self.cases) if row["case_id"] == case_id)
+            self.index.remove_ids(np.array([idx], dtype=np.int64))
+            self.cases.pop(idx)
+            self._ids.remove(case_id)
+            self._persist()
+            return True
 
     def search(self, text: str, top_k: int = 3) -> List[Dict[str, Any]]:
-        if self.index.ntotal == 0:
-            return []
-        scores, ids = self.index.search(_normalize(self.encoder.encode([text])), min(top_k, self.index.ntotal))
-        return [{**self.cases[i], "similarity": round(float(min(max(s, 0.0), 1.0)), 4)}
-                for s, i in zip(scores[0], ids[0]) if i >= 0]
+        with self._lock:
+            if self.index.ntotal == 0:
+                return []
+            scores, ids = self.index.search(_normalize(self.encoder.encode([text])), min(top_k, self.index.ntotal))
+            return [{**self.cases[i], "similarity": round(float(min(max(s, 0.0), 1.0)), 4)}
+                    for s, i in zip(scores[0], ids[0]) if i >= 0]
 
     def __len__(self) -> int:
         return len(self.cases)
@@ -190,19 +207,21 @@ class CaseStore:
 def case_from_event(event, label: int, source: str) -> Dict[str, Any]:
     outcome = "confirmed fraud" if label else "legitimate"
     return {"case_id": f"{source}:{event.transaction_id}", "transaction_id": event.transaction_id, "label": int(label),
+            "known_at": (datetime.now(timezone.utc).replace(tzinfo=None) if source == "feedback" else event.timestamp).isoformat(),
             "source": source, "text": f"{event.to_context_text()} Outcome: {outcome}.",
             "amount": event.transaction_amount, "merchant_category": event.merchant_category,
             "location": event.location, "failed_transaction_count_7d": event.failed_transaction_count_7d}
 
 
-def build_default_store(directory: Path, backend: str, limit: int = 2000) -> CaseStore:
-    """Embed training-split fraud cases (never val/test) into a fresh store."""
+def build_default_store(directory: Path, backend: str, limit: int = 2000, artifacts=None) -> CaseStore:
+    """Only the generated training corpus is indexed by default, never imported customer data."""
     from config import settings
-    from schema import TransactionEvent, load_dataset, split_labels
-    df = load_dataset(settings.DATASET_PATH)
-    frauds = df[(split_labels(df["timestamp"]) == "train") & (df["fraud_label"] == 1)].head(limit)
-    cases = [case_from_event(TransactionEvent.model_validate(r), 1, "history") for r in frauds.to_dict("records")]
-    return CaseStore.create(directory, make_encoder(backend, settings.EMBEDDING_MODEL), cases)
+    model_dir = Path(artifacts or settings.ARTIFACTS_DIR) / "model"
+    meta = json.loads((model_dir / "feature_meta.json").read_text())
+    if meta["source"] != "synthetic_sessions":
+        raise CaseStoreError("no approved case corpus for this data source")
+    examples = json.loads((model_dir / "training_cases.json").read_text())[:limit]
+    return CaseStore.create(directory, make_encoder(backend, settings.EMBEDDING_MODEL), examples)
 
 
 def main(argv=None) -> None:
@@ -210,8 +229,9 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=2000, help="max training fraud cases to embed")
     args = ap.parse_args(argv)
-    store = build_default_store(settings.CASE_STORE_DIR, settings.EMBEDDING_BACKEND, args.limit)
-    print(f"case store built: {len(store)} cases ({store.encoder.name}) at {settings.CASE_STORE_DIR}")
+    meta = json.loads((settings.ARTIFACTS_DIR / "model/feature_meta.json").read_text())
+    store = build_default_store(settings.CASE_STORE_DIR / meta["dataset_sha256"], settings.EMBEDDING_BACKEND, args.limit)
+    print(f"case store built: {len(store)} cases ({store.encoder.name}) at {store.dir}")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """Canonical transaction schema: the single source of truth for API, batch, simulator, training and tests."""
 import re
-from datetime import datetime
-from typing import Any, Dict, Literal, Optional
+from datetime import datetime, timezone
+from typing import Annotated, Any, Dict, Literal, Optional
 
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -12,6 +12,8 @@ Location = Literal["London", "Mumbai", "New York", "Sydney", "Tokyo"]
 MerchantCategory = Literal["Clothing", "Electronics", "Groceries", "Restaurants", "Travel"]
 CardType = Literal["Amex", "Discover", "Mastercard", "Visa"]
 AuthMethod = Literal["Biometric", "OTP", "PIN", "Password"]
+Token = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,127}$")]
+TOKEN_FIELDS = ("device_id", "terminal_id", "ip_id", "merchant_id", "recipient_id", "payment_token")
 
 
 def _squash(key: str) -> str:
@@ -22,7 +24,7 @@ def _squash(key: str) -> str:
 class TransactionEvent(BaseModel):
     """One payment event. Field names are snake_case; any key spelling that squashes to a field name is accepted."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True, allow_inf_nan=False)
 
     transaction_id: str = Field(min_length=1)
     user_id: str = Field(min_length=1)
@@ -42,7 +44,14 @@ class TransactionEvent(BaseModel):
     card_age: int = Field(ge=0)
     transaction_distance: float = Field(ge=0)
     authentication_method: AuthMethod
-    # Upstream score whose threshold defines the label: accepted for audit/rules, never a model feature.
+    # Opaque, pre-tokenized identifiers only. Never infer identity from 'Mobile' or merchant category.
+    device_id: Optional[Token] = None
+    terminal_id: Optional[Token] = None
+    ip_id: Optional[Token] = None
+    merchant_id: Optional[Token] = None
+    recipient_id: Optional[Token] = None
+    payment_token: Optional[Token] = None
+    # Upstream score whose threshold defines the label: accepted for offline audit, never a model feature.
     risk_score: Optional[float] = Field(default=None, ge=0, le=1)
     is_weekend: Optional[int] = Field(default=None, ge=0, le=1)
     fraud_label: Optional[int] = Field(default=None, ge=0, le=1)
@@ -62,8 +71,9 @@ class TransactionEvent(BaseModel):
 
     @model_validator(mode="after")
     def _derive_weekend(self) -> "TransactionEvent":
-        if self.is_weekend is None:
-            object.__setattr__(self, "is_weekend", int(self.timestamp.weekday() >= 5))
+        if self.timestamp.tzinfo:
+            object.__setattr__(self, "timestamp", self.timestamp.astimezone(timezone.utc).replace(tzinfo=None))
+        object.__setattr__(self, "is_weekend", int(self.timestamp.weekday() >= 5))
         return self
 
     def to_context_text(self) -> str:
@@ -97,7 +107,10 @@ def canonical_frame(df: pd.DataFrame) -> pd.DataFrame:
     missing = [f for f, info in TransactionEvent.model_fields.items() if info.is_required() and f not in out]
     if missing:
         raise ValueError(f"missing required columns: {missing}")
-    out["timestamp"] = pd.to_datetime(out["timestamp"], errors="raise")
+    out["timestamp"] = pd.to_datetime(out["timestamp"], format="mixed", utc=True, errors="raise").dt.tz_localize(None)
+    for key in TOKEN_FIELDS:
+        if key in out:
+            out[key] = out[key].astype(object).where(out[key].notna(), None)
     return out.sort_values(["timestamp", "transaction_id"], kind="stable").reset_index(drop=True)
 
 
@@ -105,7 +118,7 @@ def load_dataset(path: str) -> pd.DataFrame:
     return canonical_frame(pd.read_csv(path))
 
 
-# Never model features: risk_score's threshold (> 0.85) is part of the label generator (see CLAUDE.md).
+# Never model features: risk_score's threshold (> 0.85) is part of the label generator.
 LEAKAGE_EXCLUDED = ("risk_score", "fraud_label")
 RAW_NUMERIC_FEATURES = [
     "transaction_amount", "account_balance", "ip_address_flag", "previous_fraudulent_activity",

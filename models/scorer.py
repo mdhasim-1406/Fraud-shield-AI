@@ -1,34 +1,31 @@
-"""Layer 2 online scorer: features -> anomaly -> LightGBM -> calibration -> SHAP -> rules -> 4-tier decision.
-
-Deterministic, in-process and network-free. Target p50 well under 100 ms per transaction.
-"""
+"""Process-local, outcome-blind serving. No language model in the decision path."""
+import hashlib
 import json
 import math
 import threading
 import time
-import warnings
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import joblib
 import lightgbm as lgb
 import numpy as np
-import pandas as pd
-import shap
+from scipy.special import expit
 
-from features.pipeline import MODEL_FEATURES, RULE_CONTEXT_FIELDS, FeatureBuilder, to_model_frame
+from features.graph_features import evidence
+from features.pipeline import DYNAMIC_FEATURES, MODEL_FEATURES, RULE_CONTEXT_FIELDS, FeatureBuilder, to_model_frame
 from models.anomaly import AnomalyModel
 from rules.engine import RuleEngine, decide, model_tier
 from schema import CATEGORICAL_FIELDS, TransactionEvent
 
-TOP_K_SHAP = 5
-# shap >= 0.45 warns on every call that binary LightGBM output is a [neg, pos] list; we index pos explicitly.
-warnings.filterwarnings("ignore", message="LightGBM binary classifier with TreeExplainer")
-
 
 class DuplicateTransaction(ValueError):
+    pass
+
+
+class InvalidEvent(ValueError):
     pass
 
 
@@ -36,13 +33,10 @@ class ArtifactsMissing(FileNotFoundError):
     pass
 
 
-def _clean(value: Any) -> Any:
-    """numpy / NaN -> JSON-safe Python."""
+def _clean(value: Any):
     if isinstance(value, (np.floating, float)):
-        return None if math.isnan(float(value)) else round(float(value), 6)
-    if isinstance(value, np.integer):
-        return int(value)
-    return value
+        return round(float(value), 6) if math.isfinite(value) else None
+    return int(value) if isinstance(value, np.integer) else value
 
 
 @dataclass
@@ -54,96 +48,112 @@ class ScoreResult:
     probability: float
     uncalibrated_probability: float
     anomaly_score: float
-    active_rules: List[Dict[str, Any]]
-    shadow_rules: List[Dict[str, Any]]
-    shap_top: List[Dict[str, Any]]
-    velocity: Dict[str, Any]
-    graph: Dict[str, Any]
+    active_rules: list
+    shadow_rules: list
+    shap_top: list
+    velocity: dict
+    graph: dict
+    entities: dict
+    graph_alert: bool
+    graph_evidence: list[str]
+    model_id: str
+    source: str
+    shadow_review: bool
     latency_ms: float
     scored_at: str
-    event: Dict[str, Any] = field(repr=False)
+    event: dict = field(repr=False)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self):
         return asdict(self)
 
 
 class Scorer:
-    def __init__(self, booster: lgb.Booster, anomaly: AnomalyModel, calibrator, meta: Dict[str, Any],
-                 rules: RuleEngine, builder: Optional[FeatureBuilder] = None):
-        if meta["features"] != MODEL_FEATURES:
-            raise ValueError("artifact feature list does not match code; retrain with python -m models.train")
+    def __init__(self, booster, anomaly, calibrator, meta, rules, builder=None):
         self.booster, self.anomaly, self.calibrator, self.meta, self.rules = booster, anomaly, calibrator, meta, rules
+        self.model_id = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()[:16]
+        self.serving_from = datetime.fromisoformat(meta["serving_from"])
         self.builder = builder or FeatureBuilder()
-        self.explainer = shap.TreeExplainer(booster)
-        self.seen: set = set()
+        self.seen = set()
         self._lock = threading.Lock()
 
     @classmethod
-    def load(cls, artifacts_dir: Path, rules: RuleEngine, history: Optional[pd.DataFrame] = None) -> "Scorer":
-        model_dir = Path(artifacts_dir) / "model"
-        needed = ["lgbm.txt", "anomaly.joblib", "calibrator.joblib", "feature_meta.json"]
-        missing = [n for n in needed if not (model_dir / n).exists()]
-        if missing:
-            raise ArtifactsMissing(f"missing {missing} in {model_dir}; run: python -m models.train")
-        scorer = cls(lgb.Booster(model_file=str(model_dir / "lgbm.txt")), AnomalyModel.load(model_dir / "anomaly.joblib"),
-                     joblib.load(model_dir / "calibrator.joblib"),
-                     json.loads((model_dir / "feature_meta.json").read_text()), rules)
+    def load(cls, artifacts_dir, rules, history=None, builder=None):
+        root = Path(artifacts_dir) / "model"
+        needed = ("lgbm.txt", "anomaly.joblib", "calibrator.joblib")
+        if not all((root / name).is_file() for name in (*needed, "feature_meta.json")):
+            raise ArtifactsMissing(f"incomplete model at {root}; run: python -m models.train")
+        meta = json.loads((root / "feature_meta.json").read_text())
+        expected = MODEL_FEATURES if meta.get("source") == "legacy_control" else DYNAMIC_FEATURES
+        if meta.get("version") != 3 or meta.get("features") != expected:
+            raise ValueError("incompatible model schema; retrain with python -m models.train")
+        # Integrity check against accidental mixing; load only trusted, locally trained joblib files.
+        for name in needed:
+            if hashlib.sha256((root / name).read_bytes()).hexdigest() != meta["model_sha256"][name]:
+                raise ValueError(f"artifact checksum mismatch: {name}")
+        scorer = cls(lgb.Booster(model_file=str(root / "lgbm.txt")), AnomalyModel.load(root / "anomaly.joblib"),
+                     joblib.load(root / "calibrator.joblib"), meta, rules, builder)
         if history is not None:
-            scorer.warm_up(history)
+            for rec in history.to_dict("records"):
+                scorer.observe(TransactionEvent.model_validate(rec))
         return scorer
 
-    def warm_up(self, history: pd.DataFrame) -> None:
-        """Replay labelled history (canonical, time-sorted) into the velocity store and graph."""
-        for rec in history.to_dict("records"):
-            event = TransactionEvent.model_validate(rec)
-            self.builder.commit(event, rec.get("fraud_label"))
-            self.seen.add(event.transaction_id)
+    def observe(self, event):
+        if event.transaction_id in self.seen:
+            raise DuplicateTransaction(f"transaction {event.transaction_id} was already scored")
+        self.builder.commit(event)
+        self.seen.add(event.transaction_id)
 
-    def score(self, event: TransactionEvent) -> ScoreResult:
-        start = time.perf_counter()
+    def score(self, event: TransactionEvent, persist=None) -> ScoreResult:
+        if event.fraud_label is not None or event.risk_score is not None:
+            raise InvalidEvent("labels and upstream risk scores are offline-only")
+        if event.timestamp < self.serving_from:
+            raise InvalidEvent(f"event predates model freeze: {self.serving_from.isoformat()} UTC")
         with self._lock:
             if event.transaction_id in self.seen:
                 raise DuplicateTransaction(f"transaction {event.transaction_id} was already scored")
-            feats = self.builder.online(event)
-            X = to_model_frame([feats])
-            feats["anomaly_score"] = float(self.anomaly.transform(X)[0])
-            X["anomaly_score"] = feats["anomaly_score"]
-            X = X[MODEL_FEATURES]
-            raw = float(self.booster.predict(X)[0])  # uncalibrated probability; calibrator was fit on the same scale
-            probability = float(self.calibrator.predict([raw])[0])
-            contrib = self.explainer.shap_values(X)
-            contrib = np.asarray(contrib[1] if isinstance(contrib, list) else contrib)[0]  # log-odds space
+            result = self._evaluate(event)
+            if persist:
+                persist(result)  # durable before feature updates; recover projections by replaying the journal
+            self.observe(event)
+            return result
 
-            ctx = {**event.model_dump(), **feats, "model_probability": probability}
-            evaluation = self.rules.evaluate(ctx, tx_id=event.transaction_id)
-            thresholds = self.rules.thresholds
-            decision = decide(probability, thresholds, evaluation)
-
-            self.builder.commit(event)
-            self.seen.add(event.transaction_id)
-
-        order = np.argsort(-np.abs(contrib))[:TOP_K_SHAP]
-        shap_top = [{"feature": MODEL_FEATURES[i],
-                     "value": str(X.iloc[0, i]) if MODEL_FEATURES[i] in CATEGORICAL_FIELDS else _clean(X.iloc[0, i]),
-                     "shap": round(float(contrib[i]), 6)} for i in order]
+    def _evaluate(self, event):
+        start = time.perf_counter()
+        features = self.builder.online(event)
+        frame = to_model_frame([features])
+        features["anomaly_score"] = float(self.anomaly.transform(frame)[0])
+        frame["anomaly_score"] = features["anomaly_score"]
+        frame = frame[self.meta["features"]]
+        # LightGBM's native TreeSHAP returns per-feature log-odds and an intercept in a single pass.
+        contributions = self.booster.predict(frame, pred_contrib=True, num_threads=1)[0]
+        margin = float(contributions.sum())
+        probability = float(self.calibrator.predict_proba([[margin]])[0, 1])
+        ctx = {**event.model_dump(), **features, "model_probability": probability}
+        evaluation = self.rules.evaluate(ctx, tx_id=event.transaction_id)
+        thresholds = self.rules.thresholds
+        top = []
+        for i in np.argsort(-np.abs(contributions[:-1]))[:5]:
+            name = frame.columns[i]
+            value = str(features[name]) if name in CATEGORICAL_FIELDS else _clean(features[name])
+            top.append(dict(feature=name, value=value, shap=round(float(contributions[i]), 6)))
+        links = {k: _clean(v) for k, v in features.items() if k.startswith("entity_")}
         return ScoreResult(
-            transaction_id=event.transaction_id, user_id=event.user_id, decision=decision,
-            model_tier=model_tier(probability, thresholds), probability=round(probability, 6), uncalibrated_probability=round(raw, 6),
-            anomaly_score=round(feats["anomaly_score"], 6),
-            active_rules=[asdict(h) for h in evaluation.active_hits],
-            shadow_rules=[asdict(h) for h in evaluation.shadow_hits],
-            shap_top=shap_top,
-            velocity={k: _clean(v) for k, v in feats.items() if k.startswith(("vel_", "secs_", "user_prior", "amount_to"))},
-            graph={k: _clean(v) for k, v in feats.items() if k.startswith("graph_")},
+            transaction_id=event.transaction_id, user_id=event.user_id,
+            decision=decide(probability, thresholds, evaluation), model_tier=model_tier(probability, thresholds),
+            probability=probability, uncalibrated_probability=float(expit(margin)),
+            anomaly_score=_clean(features["anomaly_score"]), active_rules=[asdict(h) for h in evaluation.active_hits],
+            shadow_rules=[asdict(h) for h in evaluation.shadow_hits], shap_top=top,
+            velocity={k: _clean(v) for k, v in features.items() if k.startswith(("vel_", "secs_", "user_prior", "amount_to"))},
+            graph={k: _clean(v) for k, v in features.items() if k.startswith("graph_")},
+            entities=links, graph_evidence=evidence(links),
+            graph_alert=any(hit.id in {"R006", "R007"} for hit in evaluation.shadow_hits),
+            model_id=self.model_id, source=self.meta["source"], shadow_review=probability > self.meta["review_above"],
             latency_ms=round((time.perf_counter() - start) * 1000, 3),
-            scored_at=datetime.now(timezone.utc).isoformat(),
-            event=event.model_dump(mode="json"),
-        )
+            scored_at=datetime.now(timezone.utc).isoformat(), event=event.model_dump(mode="json"))
 
-    def add_label(self, event: TransactionEvent, label: int) -> None:
-        """Analyst feedback: attach the confirmed outcome to the graph's attribute nodes."""
+    def add_label(self, event: TransactionEvent, label: int, known_at=None):
         with self._lock:
-            self.builder.graph.add_label(event.model_dump(), label)
+            self.builder.graph.add_label(event.model_dump(), label, known_at)
 
 
 def build_rule_engine(path: Path) -> RuleEngine:

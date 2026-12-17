@@ -1,4 +1,4 @@
-# Pinned to the versions the test suite passed with (Python 3.13). See CLAUDE.md for commands.
+# Tested on Python 3.12. Use LightGBM’s native TreeSHAP contributions.
 
 # API
 fastapi==0.168.0
@@ -14,9 +14,8 @@ pandas==3.0.5
 scipy==1.18.1
 scikit-learn==1.10.0
 lightgbm==4.7.0
-shap==0.54.1
-networkx==3.7
 joblib==1.6.0
+threadpoolctl==3.8.0
 
 # Layer 4 RAG (default EMBEDDING_BACKEND=tfidf needs only faiss + scikit-learn: no model downloads)
 faiss-cpu==1.16.1

@@ -146,7 +146,7 @@ def test_shipped_rules_file_is_valid_and_backtests_on_dataset():
     assert {s.id for s in eng.specs} >= {"R001", "R002"}
     df = load_dataset(settings.DATASET_PATH).head(5000)
     res = backtest_rule(next(s for s in eng.specs if s.id == "R001"), df)
-    assert res["precision"] == 1.0  # R001 encodes half of the synthetic label generator (see CLAUDE.md)
+    assert res["precision"] == 1.0  # R001 encodes half of the synthetic label generator
 
 
 def test_anomaly_guard_catches_or_bypass_but_allows_real_conjunction():

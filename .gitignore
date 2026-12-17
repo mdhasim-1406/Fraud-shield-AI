@@ -34,3 +34,9 @@ nohup.out
 # OS
 .DS_Store
 Thumbs.db
+
+# Local payment history and optional benchmarks (never commit raw inputs)
+.venv/
+*.sqlite3*
+*.parquet
+creditcard.csv

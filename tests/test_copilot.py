@@ -136,6 +136,9 @@ def test_feedback_logs_label_updates_graph_and_case_store(env):
     assert line["label"] == "CONFIRMED_FRAUD" and line["analyst"] == "ana" and line["decision"] == env["result"].decision
     svc.submit(FeedbackRequest(transaction_id="TX_F", label="FALSE_POSITIVE", analyst="bo"))
     assert labels[-1] == ("TX_F", 0)
+    restored = CaseStore.load(env["store"].dir, FakeEncoder())
+    assert not any(c["case_id"] == "feedback:TX_F" for c in restored.cases)
+    assert restored.index.ntotal == len(restored) == 5
 
 
 def test_feedback_promotes_draft_into_rules_yaml_as_shadow(env):
@@ -193,7 +196,7 @@ def test_deterministic_backend_drafts_valid_shadow_rule_when_no_active_rule_fire
 
 def test_unknown_backend_rejected(env):
     with pytest.raises(ValueError):
-        CopilotAgent(env["tools"], "http://ollama", "m", backend="gpt")
+        CopilotAgent(env["tools"], "http://ollama", "m", backend="unsupported")
 
 
 def test_max_concurrent_bounds_parallel_ollama_calls(env):

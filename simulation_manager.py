@@ -7,7 +7,7 @@ import asyncio
 import logging
 import random
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -28,14 +28,14 @@ class TransactionSimulator:
         df = load_dataset(dataset_path)
         last = df.groupby("user_id").tail(1)
         self.personas: List[Dict[str, Any]] = last.sample(min(n_personas, len(last)), random_state=seed).to_dict("records")
-        self.clock = datetime.now().replace(microsecond=0)
+        self.clock = datetime.now(timezone.utc).replace(microsecond=0)
         self.sent = 0
 
     # ---- event generation (always schema-valid)
     def _base(self, persona: Dict[str, Any]) -> Dict[str, Any]:
         self.clock += timedelta(seconds=self.rng.randint(5, 90))
         fields = [f for f in TransactionEvent.model_fields if f not in ("risk_score", "fraud_label", "is_weekend")]
-        event = {f: persona[f] for f in fields}
+        event = {f: persona[f] for f in fields if f in persona}
         event.update(transaction_id=f"SIM-{uuid.uuid4().hex[:12]}", timestamp=self.clock.isoformat(),
                      transaction_amount=round(max(1.0, persona["avg_transaction_amount_7d"] * self.rng.uniform(0.3, 1.6)), 2),
                      failed_transaction_count_7d=self.rng.choice([0, 0, 1, 1, 2, 3]))
@@ -92,7 +92,7 @@ class TransactionSimulator:
         return result
 
     async def run(self, max_cycles: Optional[int] = None) -> None:
-        async with httpx.AsyncClient(timeout=10.0, transport=self.transport) as client:
+        async with httpx.AsyncClient(timeout=10.0, transport=self.transport, trust_env=False) as client:
             cycle = 0
             while max_cycles is None or cycle < max_cycles:
                 await asyncio.sleep(self.interval)

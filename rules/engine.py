@@ -18,6 +18,7 @@ import pandas as pd
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from features.pipeline import RULE_CONTEXT_FIELDS
 from schema import TransactionEvent
 
 logger = logging.getLogger("fraudshield.rules")
@@ -97,7 +98,8 @@ def _eval(node: ast.AST, ctx: Dict[str, Any]) -> Any:
     if isinstance(node, ast.Name):
         if node.id not in ctx:
             raise KeyError(f"rule context is missing field '{node.id}'")
-        return ctx[node.id]
+        value = ctx[node.id]
+        return None if isinstance(value, float) and pd.isna(value) else value
     if isinstance(node, ast.Constant):
         return node.value
     if isinstance(node, (ast.List, ast.Tuple)):
@@ -152,7 +154,9 @@ class RuleSpec(BaseModel):
 
     def compiled(self, allowed: Set[str]) -> Condition:
         cond = compile_condition(self.condition, allowed)
-        # CLAUDE.md rule 4: the anomaly score is a model feature, never a standalone live blocker.
+        if self.mode == "ACTIVE" and any(name.startswith(("entity_", "graph_")) for name in cond.names):
+            raise RuleSyntaxError(f"rule {self.id}: graph evidence is SHADOW only")
+        # The anomaly score is a model feature, never a standalone live blocker.
         if self.mode == "ACTIVE" and self.action != "ALLOW" and "anomaly_score" in cond.names and _anomaly_only(cond.tree.body):
             raise RuleSyntaxError(f"rule {self.id}: an ACTIVE rule may not act on anomaly_score alone")
         return cond
@@ -224,7 +228,7 @@ class RuleEngine:
     def __init__(self, path: Path, allowed_fields: Optional[Iterable[str]] = None,
                  today: Callable[[], date] = date.today):
         self.path = Path(path)
-        self.allowed = set(allowed_fields) if allowed_fields is not None else set(BASE_RULE_FIELDS)
+        self.allowed = set(allowed_fields) if allowed_fields is not None else set(RULE_CONTEXT_FIELDS)
         self.today = today
         self.last_reload_error: Optional[str] = None
         self.shadow_log: deque = deque(maxlen=1000)

@@ -151,7 +151,8 @@ class CopilotTools:
     def get_velocity_and_graph_context(self, tx_id: str) -> Dict[str, Any]:
         r = self._result(tx_id)
         return {"velocity": r["velocity"], "graph": r["graph"], "anomaly_score": r["anomaly_score"],
-                "note": "graph is user<->attribute only; no device/IP/card IDs exist in this data"}
+                "entities": r["entities"], "graph_evidence": r["graph_evidence"],
+                "note": "Category novelty is not identity. Null token metrics mean ID unavailable."}
 
     def search_similar_fraud_cases(self, tx_id: str, top_k: int = 3) -> Dict[str, Any]:
         store = self.case_store_getter()
@@ -159,7 +160,8 @@ class CopilotTools:
             return {"available": False, "cases": [], "reason": "case store not loaded (python -m rag.case_store)"}
         from schema import TransactionEvent
         event = TransactionEvent.model_validate(self._result(tx_id)["event"])
-        hits = store.search(event.to_context_text(), top_k)
+        hits = [hit for hit in store.search(event.to_context_text(), top_k)
+                if hit.get("known_at", "") < event.timestamp.isoformat() and hit.get("transaction_id") != tx_id]
         return {"available": True, "cases": [{k: h[k] for k in ("case_id", "label", "similarity", "text")} for h in hits]}
 
     def draft_shadow_rule(self, tx_id: str, pattern_summary: str, draft: RuleDraft) -> Dict[str, Any]:
@@ -187,6 +189,7 @@ def template_report(decision: str, outputs: Dict[str, Any]) -> InvestigationRepo
     evidence = [f"SHAP {f['feature']}={f['value']} contributes {f['shap']:+.3f} log-odds" for f in factors]
     evidence.append(f"velocity: {vel.get('vel_count_1h')} prior tx in 1h, {vel.get('vel_count_24h')} in 24h, "
                     f"{vel.get('vel_count_7d')} in 7d")
+    evidence.extend(ctx["graph_evidence"])
     if not sim["available"]:
         evidence.append(f"similar-case search unavailable: {sim['reason']}")
     elif sim["cases"]:
@@ -195,7 +198,7 @@ def template_report(decision: str, outputs: Dict[str, Any]) -> InvestigationRepo
     # Draft a SHADOW rule from the strongest fraud-ward driver only when no ACTIVE rule already covers the case.
     draft = None
     top = next((f for f in factors if f["shap"] > 0 and f["value"] is not None and f["feature"] != "anomaly_score"), None)
-    if not fired and top is not None:
+    if decision != "ALLOW" and not fired and top is not None:
         cond = (f"{top['feature']} == {top['value']!r}" if top["feature"] in CATEGORICAL_FIELDS
                 else f"{top['feature']} >= {top['value']!r}")
         draft = RuleDraft(name=f"Draft: elevated {top['feature']}", condition=cond, action=decision,
@@ -230,8 +233,8 @@ class CopilotAgent:
         self._sem = asyncio.Semaphore(max(1, max_concurrent))  # bounds simultaneous Ollama calls after a big batch
         self.jobs = BoundedStore()
 
-    def enqueue(self, tx_id: str, decision: str) -> Optional[Investigation]:
-        if decision not in FLAGGED:
+    def enqueue(self, tx_id: str, decision: str, *, shadow=False) -> Optional[Investigation]:
+        if decision not in FLAGGED and not shadow:
             return None
         inv = Investigation(transaction_id=tx_id, decision=decision)
         self.jobs.put(tx_id, inv)
@@ -246,7 +249,7 @@ class CopilotAgent:
         return inv
 
     async def _chat(self, messages: List[Dict[str, str]]) -> str:
-        async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout, transport=self.transport) as client:
+        async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout, transport=self.transport, trust_env=False) as client:
             resp = await client.post("/api/chat", json={"model": self.model, "messages": messages, "stream": False,
                                                        "format": "json", "options": {"temperature": 0, "seed": 42}})
             resp.raise_for_status()

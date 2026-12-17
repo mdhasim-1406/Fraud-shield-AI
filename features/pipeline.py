@@ -1,56 +1,60 @@
-"""One feature path for training and serving: raw event fields + velocity + graph (+ anomaly_score added by the model)."""
-from typing import Any, Dict, Optional, get_args
+"""Shared event-time feature path. Labels and raw identity tokens are never predictive columns."""
+from typing import get_args
 
 import pandas as pd
 
-from features.graph_features import GRAPH_FEATURES, EntityGraph
-from features.velocity_store import VELOCITY_FEATURES, InMemoryVelocityStore, VelocityStore
-from schema import CATEGORICAL_FIELDS, RAW_NUMERIC_FEATURES, TransactionEvent
+from features.graph_features import CONFIRMED_FEATURES, ENTITY_FEATURES, GRAPH_FEATURES, EntityGraph
+from features.velocity_store import VELOCITY_FEATURES, InMemoryVelocityStore
+from schema import CATEGORICAL_FIELDS, LEAKAGE_EXCLUDED, TOKEN_FIELDS, TransactionEvent
 
 CATEGORIES = {f: list(get_args(TransactionEvent.model_fields[f].annotation)) for f in CATEGORICAL_FIELDS}
-ANOMALY_INPUTS = RAW_NUMERIC_FEATURES + ["hour"]
-MODEL_FEATURES = ANOMALY_INPUTS + CATEGORICAL_FIELDS + VELOCITY_FEATURES + GRAPH_FEATURES + ["anomaly_score"]
-RULE_CONTEXT_FIELDS = set(TransactionEvent.model_fields) | set(MODEL_FEATURES) | {"model_probability"}
+# Upstream aggregate counters are audit fields, not behavioral evidence. Keep failed_7d only for the v2 control.
+ANOMALY_INPUTS = ["transaction_amount", "account_balance", "ip_address_flag", "card_age",
+                  "transaction_distance", "is_weekend", "hour"]
+STATIC_FEATURES = ANOMALY_INPUTS + CATEGORICAL_FIELDS
+DYNAMIC_FEATURES = STATIC_FEATURES + VELOCITY_FEATURES + ["anomaly_score"]
+# Keep graph in evidence and shadow rules until it beats velocity on independent histories.
+GRAPH_CHALLENGER = DYNAMIC_FEATURES + GRAPH_FEATURES + ENTITY_FEATURES
+MODEL_FEATURES = DYNAMIC_FEATURES + ["failed_transaction_count_7d"]
+RULE_CONTEXT_FIELDS = ((set(TransactionEvent.model_fields) - set(LEAKAGE_EXCLUDED) - set(TOKEN_FIELDS))
+                       | set(MODEL_FEATURES) | set(GRAPH_CHALLENGER) | set(CONFIRMED_FEATURES) | {"model_probability"})
 
 
 class FeatureBuilder:
-    def __init__(self, velocity: Optional[VelocityStore] = None, graph: Optional[EntityGraph] = None):
+    def __init__(self, velocity=None, graph=None):
         self.velocity = velocity or InMemoryVelocityStore()
         self.graph = graph or EntityGraph()
 
-    def online(self, event: TransactionEvent) -> Dict[str, Any]:
-        """Features for `event` from history strictly before it. Does not mutate state."""
+    def online(self, event: TransactionEvent):
         data = event.model_dump()
-        feats: Dict[str, Any] = {f: data[f] for f in RAW_NUMERIC_FEATURES + CATEGORICAL_FIELDS}
-        feats["hour"] = event.timestamp.hour
-        feats.update(self.velocity.features(event.user_id, event.timestamp, event.transaction_amount))
-        feats.update(self.graph.features(data))
-        return feats
+        features = {k: data[k] for k in STATIC_FEATURES if k != "hour"}
+        features["hour"] = event.timestamp.hour
+        features["failed_transaction_count_7d"] = event.failed_transaction_count_7d
+        features.update(self.velocity.features(event.user_id, event.timestamp, event.transaction_amount))
+        features.update(self.graph.features(data, advisory=False, extended=True))
+        return features
 
-    def commit(self, event: TransactionEvent, label: Optional[int] = None) -> None:
+    def commit(self, event: TransactionEvent):
         self.velocity.record(event.user_id, event.timestamp, event.transaction_amount)
-        self.graph.observe(event.model_dump(), label)
+        self.graph.observe(event.model_dump())
 
 
-def to_model_frame(rows) -> pd.DataFrame:
-    """List of feature dicts -> DataFrame with fixed column order and fixed categorical levels."""
+def to_model_frame(rows):
     df = pd.DataFrame(list(rows))
     for col, levels in CATEGORIES.items():
         df[col] = pd.Categorical(df[col], categories=levels)
     return df
 
 
-def build_offline(df: pd.DataFrame, label_mask: pd.Series, builder: Optional[FeatureBuilder] = None):
-    """Replay a canonical, time-sorted frame through the online path.
-
-    Labels feed the graph only where label_mask is True (train rows), so val/test labels never leak.
-    Returns (feature_frame, events, builder).
-    """
+def build_offline(df: pd.DataFrame, label_mask=None, builder=None):
+    """Replay exactly the live path. Old label_mask accepted for compatibility but outcome-blind by design."""
+    if not df["timestamp"].is_monotonic_increasing:
+        raise ValueError("replay must be ordered by event time")
     builder = builder or FeatureBuilder()
     rows, events = [], []
-    for rec, use_label in zip(df.to_dict("records"), label_mask.tolist()):
-        event = TransactionEvent.model_validate(rec)
+    for record in df.to_dict("records"):
+        event = TransactionEvent.model_validate(record)
         rows.append(builder.online(event))
-        builder.commit(event, rec["fraud_label"] if use_label else None)
+        builder.commit(event)
         events.append(event)
     return to_model_frame(rows), events, builder

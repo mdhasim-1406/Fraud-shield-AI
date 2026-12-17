@@ -1,12 +1,13 @@
-"""FraudShield AI v2 API.
+"""FraudShield AI v3 API.
 
-Sync path (POST /analyze, /analyze/batch): schema -> features -> LightGBM + SHAP -> rules -> decision. No LLM, no network.
+Sync path (POST /analyze, /analyze/batch): schema -> features -> LightGBM + SHAP -> rules -> decision. No language model or remote service.
 Async path: flagged decisions (STEP_UP / REVIEW / BLOCK) queue a copilot investigation as a background task.
 """
 import asyncio
 import json
 import logging
 import statistics
+import threading
 from collections import Counter, deque
 from contextlib import asynccontextmanager
 from datetime import date
@@ -15,15 +16,16 @@ from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 import uvicorn
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from config import settings
 from copilot.agent import BoundedStore, CopilotAgent, CopilotTools, ProposalStore
 from copilot.feedback import FeedbackError, FeedbackRequest, FeedbackService
-from features.pipeline import RULE_CONTEXT_FIELDS
-from models.scorer import DuplicateTransaction, Scorer, build_rule_engine
+from features.pipeline import RULE_CONTEXT_FIELDS, FeatureBuilder
+from models.journal import Journal
+from models.scorer import DuplicateTransaction, InvalidEvent, Scorer, build_rule_engine
 from schema import TransactionEvent, load_dataset
 
 logging.basicConfig(level=settings.LOG_LEVEL, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -35,7 +37,7 @@ class BatchRequest(BaseModel):
     transactions: List[TransactionEvent] = Field(min_length=1, max_length=MAX_BATCH)
 
 
-def load_case_store(directory: Path):
+def load_case_store(directory: Path, artifacts: Path):
     """Return (store, reason). The offline tfidf store is built on first start; minilm must be built explicitly.
     A missing or broken store is reported, never replaced by fake embeddings."""
     directory = Path(directory)
@@ -44,7 +46,7 @@ def load_case_store(directory: Path):
         if not (directory / "manifest.json").exists():
             if settings.EMBEDDING_BACKEND != "tfidf":
                 return None, f"no case store at {directory}; build it with: python -m rag.case_store"
-            return build_default_store(directory, "tfidf"), None
+            return build_default_store(directory, "tfidf", artifacts=artifacts), None
         stored = json.loads((directory / "manifest.json").read_text())["encoder"]
         expected = "tfidf-svd" if settings.EMBEDDING_BACKEND == "tfidf" else settings.EMBEDDING_MODEL
         if stored != expected:
@@ -58,36 +60,74 @@ def load_case_store(directory: Path):
 
 class AppState:
     def __init__(self, artifacts_dir: Path, rules_path: Path, proposals_path: Path, history,
-                 case_store_loader: Callable[[], tuple], ollama_transport: Optional[httpx.AsyncBaseTransport],
+                 case_store_loader: Optional[Callable[[], tuple]], ollama_transport: Optional[httpx.AsyncBaseTransport],
                  llm_backend: str):
         self.rules = build_rule_engine(rules_path)
-        self.scorer = Scorer.load(artifacts_dir, self.rules, history=history)
+        self.lock = threading.Lock()
+        self.healthy = True
+        velocity = None
+        if settings.REDIS_PORT:
+            from redis import Redis
+            from features.velocity_store import RedisVelocityStore
+            velocity = RedisVelocityStore(Redis(host="127.0.0.1", port=settings.REDIS_PORT, socket_timeout=1))
+            velocity.redis.ping()
+        self.scorer = Scorer.load(artifacts_dir, self.rules, history=history, builder=FeatureBuilder(velocity))
+        self.journal = Journal(proposals_path.parent / "decisions.sqlite3")
         self.scored = BoundedStore(10_000)
         self.recent: deque = deque(maxlen=500)
         self.counts: Counter = Counter()
-        self.case_store, self.case_store_error = case_store_loader()
+        for item in self.journal.records():
+            self.scorer.observe(TransactionEvent.model_validate(item["event"]))
+            self._remember(item)
+        for payload, label, at in self.journal.outcomes():
+            self.scorer.add_label(TransactionEvent.model_validate(payload), label, at)
+        self.case_store, self.case_store_error = (case_store_loader() if case_store_loader else
+            load_case_store(settings.CASE_STORE_DIR / self.scorer.meta["dataset_sha256"], artifacts_dir))
         self.proposals = ProposalStore(proposals_path)
         tools = CopilotTools(self.scored, self.proposals, RULE_CONTEXT_FIELDS, lambda: self.case_store)
         self.copilot = CopilotAgent(tools, settings.OLLAMA_BASE_URL, settings.OLLAMA_MODEL, settings.OLLAMA_TIMEOUT,
                                     transport=ollama_transport, backend=llm_backend, max_concurrent=settings.MAX_CONCURRENT)
         self.feedback = FeedbackService(Path(artifacts_dir) / "feedback.jsonl", self.scored, self.proposals, rules_path,
-                                        RULE_CONTEXT_FIELDS, self.scorer.add_label, lambda: self.case_store)
+                                        RULE_CONTEXT_FIELDS, self._label, lambda: self.case_store)
 
-    def score(self, event: TransactionEvent, tasks: BackgroundTasks) -> Dict[str, Any]:
-        result = self.scorer.score(event).to_dict()
-        self.scored.put(event.transaction_id, result)
-        inv = self.copilot.enqueue(event.transaction_id, result["decision"])
-        if inv is not None:
-            tasks.add_task(self.copilot.investigate, event.transaction_id)
-        result["investigation_status"] = inv.status if inv else None
-        self.recent.append(event.transaction_id)
+    def _label(self, event, label):
+        with self.lock:
+            known_at = self.journal.confirm(event.transaction_id, label)
+            self.scorer.add_label(event, label, known_at)
+
+    def _remember(self, result):
+        self.scored.put(result["transaction_id"], result)
+        self.recent.append(result["transaction_id"])
         self.counts[result["decision"]] += 1
         self.counts["shadow_hits"] += len(result["shadow_rules"])
-        return result
+        self.counts["shadow_reviews"] += result["shadow_review"]
+
+    def score(self, event: TransactionEvent, tasks: BackgroundTasks, key=None) -> Dict[str, Any]:
+        with self.lock:
+            replay = self.journal.replay(key, event)
+            if replay is not None:
+                return replay
+            if not self.healthy:
+                raise HTTPException(503, "restart to replay the decision journal")
+            try:
+                result = self.scorer.score(event, lambda r: self.journal.append(key, r)).to_dict()
+            except (InvalidEvent, DuplicateTransaction):
+                raise
+            except Exception as exc:
+                # After an interrupted projection we cannot safely continue from partial history.
+                self.healthy = False
+                logger.exception("scoring unavailable")
+                raise HTTPException(503, "scoring unavailable; recover from the decision journal") from exc
+            inv = self.copilot.enqueue(event.transaction_id, result["decision"], shadow=result["graph_alert"])
+            if inv is not None:
+                tasks.add_task(self.copilot.investigate, event.transaction_id)
+            result["investigation_status"] = inv.status if inv else None
+            self._remember(result)
+            return result
 
 
 def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = settings.RULES_PATH,
-               proposals_path: Path = settings.PROPOSALS_PATH, history_path: Optional[Path] = settings.DATASET_PATH,
+               proposals_path: Path = settings.PROPOSALS_PATH, history_path: Optional[Path] = None,
                case_store_loader: Optional[Callable[[], tuple]] = None,
                ollama_transport: Optional[httpx.AsyncBaseTransport] = None,
                simulator_enabled: bool = settings.SIMULATOR_ENABLED,
@@ -97,7 +137,7 @@ def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = 
     async def lifespan(app: FastAPI):
         history = load_dataset(history_path) if history_path else None
         app.state.fs = AppState(Path(artifacts_dir), Path(rules_path), Path(proposals_path), history,
-                                case_store_loader or (lambda: load_case_store(settings.CASE_STORE_DIR)), ollama_transport,
+                                case_store_loader, ollama_transport,
                                 llm_backend)
         logger.info("FraudShield ready: %d rules, history=%d rows, case_store=%s", len(app.state.fs.rules.specs),
                     0 if history is None else len(history), "ok" if app.state.fs.case_store else "unavailable")
@@ -106,20 +146,25 @@ def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = 
             from simulation_manager import TransactionSimulator
             sim_task = asyncio.create_task(TransactionSimulator(settings.API_BASE_URL, settings.DATASET_PATH,
                                                                 settings.SIMULATOR_INTERVAL).run())
-        yield
-        if sim_task:
-            sim_task.cancel()
+        try:
+            yield
+        finally:
+            if sim_task:
+                sim_task.cancel()
+            app.state.fs.journal.db.close()
+            if settings.REDIS_PORT:
+                app.state.fs.scorer.builder.velocity.close()
 
-    app = FastAPI(title="FraudShield AI", version="2.0.0", lifespan=lifespan)
+    app = FastAPI(title="FraudShield AI", version="3.0.0", lifespan=lifespan)
     app.add_middleware(CORSMiddleware, allow_origins=settings.CORS_ORIGINS, allow_credentials=False,
-                       allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+                       allow_methods=["GET", "POST"], allow_headers=["Content-Type", "Idempotency-Key"])
 
     def fs() -> AppState:
         return app.state.fs
 
     @app.get("/")
     def root():
-        return {"service": "FraudShield AI", "version": "2.0.0", "docs": "/docs", "health": "/health"}
+        return {"service": "FraudShield AI", "version": "3.0.0", "docs": "/docs", "health": "/health"}
 
     @app.get("/health")
     async def health():
@@ -128,7 +173,7 @@ def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = 
         if s.copilot.backend == "ollama":
             ollama = {"base_url": settings.OLLAMA_BASE_URL, "model": settings.OLLAMA_MODEL}
             try:
-                async with httpx.AsyncClient(base_url=settings.OLLAMA_BASE_URL, timeout=1.0,
+                async with httpx.AsyncClient(base_url=settings.OLLAMA_BASE_URL, timeout=1.0, trust_env=False,
                                              transport=ollama_transport) as c:
                     tags = (await c.get("/api/tags")).json().get("models", [])
                     ollama["reachable"] = True
@@ -136,8 +181,11 @@ def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = 
             except Exception as e:  # noqa: BLE001 - reported, scoring does not depend on Ollama
                 ollama.update(reachable=False, error=f"{type(e).__name__}: {e}")
         return {
-            "status": "ok", "scoring_engine": "ready",
-            "model": {"features": len(s.scorer.meta["features"]), "dataset_sha256": s.scorer.meta["dataset_sha256"][:12]},
+            "status": "ok" if s.healthy else "unavailable",
+            "scoring_engine": "ready" if s.healthy else "unavailable",
+            "mode": "observe_only", "velocity": "redis" if settings.REDIS_PORT else "memory",
+            "model": {"source": s.scorer.meta["source"], "id": s.scorer.model_id,
+                      "review_above": s.scorer.meta["review_above"], "features": len(s.scorer.meta["features"]), "dataset_sha256": s.scorer.meta["dataset_sha256"][:12]},
             "rules": {"count": len(s.rules.specs), "last_reload_error": s.rules.last_reload_error},
             "case_store": {"available": s.case_store is not None, "cases": len(s.case_store) if s.case_store else 0,
                            "reason": s.case_store_error},
@@ -145,9 +193,12 @@ def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = 
         }
 
     @app.post("/api/v1/analyze")
-    def analyze(event: TransactionEvent, tasks: BackgroundTasks):
+    def analyze(event: TransactionEvent, tasks: BackgroundTasks,
+                idempotency_key: Optional[str] = Header(None, min_length=1, max_length=128)):
         try:
-            return fs().score(event, tasks)
+            return fs().score(event, tasks, idempotency_key)
+        except InvalidEvent as e:
+            raise HTTPException(status_code=422, detail=str(e))
         except DuplicateTransaction as e:
             raise HTTPException(status_code=409, detail=str(e))
 
@@ -157,8 +208,9 @@ def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = 
         for event in req.transactions:
             try:
                 results.append(fs().score(event, tasks))
-            except DuplicateTransaction as e:
-                results.append({"transaction_id": event.transaction_id, "error": str(e), "status_code": 409})
+            except (InvalidEvent, DuplicateTransaction) as e:
+                results.append({"transaction_id": event.transaction_id, "error": str(e),
+                                "status_code": 422 if isinstance(e, InvalidEvent) else 409})
         return {"count": len(results), "results": results}
 
     @app.get("/api/v1/transaction/{tx_id}")
@@ -219,7 +271,7 @@ def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = 
         return {
             "total_scored": sum(s.counts[d] for d in ("ALLOW", "STEP_UP", "REVIEW", "BLOCK")),
             "decisions": {d: s.counts[d] for d in ("ALLOW", "STEP_UP", "REVIEW", "BLOCK")},
-            "shadow_rule_hits": s.counts["shadow_hits"],
+            "shadow_rule_hits": s.counts["shadow_hits"], "shadow_reviews": s.counts["shadow_reviews"],
             "latency_ms": {"p50": round(statistics.median(lat), 3) if lat else None,
                            "p95": round(sorted(lat)[int(0.95 * (len(lat) - 1))], 3) if lat else None,
                            "window": len(lat)},

@@ -44,11 +44,12 @@ def test_shap_values_sum_to_model_margin(scorer):
     X = to_model_frame([feats])
     X["anomaly_score"] = scorer.anomaly.transform(X)
     X = X[MODEL_FEATURES]
-    sv = scorer.explainer.shap_values(X)
-    sv = np.asarray(sv[1] if isinstance(sv, list) else sv)[0]
-    base = np.asarray(scorer.explainer.expected_value).ravel()[-1]
+    values = scorer.booster.predict(X, pred_contrib=True)[0]
     margin = scorer.booster.predict(X, raw_score=True)[0]
-    assert abs(sv.sum() + base - margin) < 1e-4
+    assert abs(values.sum() - margin) < 1e-8
+    result = scorer.score(ev)
+    for factor in result.shap_top:
+        assert factor["shap"] == pytest.approx(values[MODEL_FEATURES.index(factor["feature"])], abs=1e-6)
 
 
 def test_decision_is_deterministic_across_fresh_scorers(artifacts, dataset):
