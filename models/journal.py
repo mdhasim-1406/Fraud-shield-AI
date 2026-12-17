@@ -18,9 +18,25 @@ class Journal:
         self.db.execute("""CREATE TABLE IF NOT EXISTS outcomes (
             tx TEXT NOT NULL, known_at TEXT NOT NULL, label INTEGER NOT NULL)""")
 
-    def confirm(self, tx, label):
+        self.db.execute("""CREATE INDEX IF NOT EXISTS outcomes_by_tx ON outcomes (tx)""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS label_requests (
+            request_key TEXT PRIMARY KEY, payload TEXT NOT NULL)""")
+
+    def confirm(self, tx, label, key, payload):
         now = datetime.now(timezone.utc)
         with self.db:
+            if key:
+                row = self.db.execute("SELECT payload FROM label_requests WHERE request_key=?", (key,)).fetchone()
+                if row:
+                    if row[0] != payload:
+                        raise DuplicateTransaction("feedback key already used with different content")
+                    return None
+            previous = self.db.execute("SELECT label FROM outcomes WHERE tx=? ORDER BY rowid DESC LIMIT 1",
+                                       (tx,)).fetchone()
+            if key:
+                self.db.execute("INSERT INTO label_requests VALUES (?,?)", (key, payload))
+            if previous == (label,):
+                return None
             self.db.execute("INSERT INTO outcomes VALUES (?,?,?)", (tx, now.isoformat(), label))
         return now
 

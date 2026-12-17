@@ -1,4 +1,5 @@
 """Analyst feedback loop: label flagged transactions and promote copilot-drafted rules into rules.yaml as SHADOW."""
+import hashlib
 import json
 import threading
 from datetime import datetime, timezone
@@ -29,14 +30,16 @@ class FeedbackError(ValueError):
 
 class FeedbackService:
     def __init__(self, log_path: Path, scored: BoundedStore, proposals: ProposalStore, rules_path: Path,
-                 allowed_fields: set, on_label: Callable[[TransactionEvent, int], None],
+                 allowed_fields: set, on_label: Callable[[TransactionEvent, int, Optional[str], str], Optional[datetime]],
                  case_store_getter: Callable[[], Any]):
         self.log_path, self.scored, self.proposals, self.rules_path = Path(log_path), scored, proposals, Path(rules_path)
         self.allowed, self.on_label, self.case_store_getter = allowed_fields, on_label, case_store_getter
         self._lock = threading.Lock()
         self._promote_lock = threading.Lock()  # one promotion at a time: no duplicate rule ids from double clicks
 
-    def submit(self, req: FeedbackRequest) -> Dict[str, Any]:
+    def submit(self, req: FeedbackRequest, key: Optional[str] = None) -> Dict[str, Any]:
+        if key is not None and req.promote_proposal_id is not None:
+            raise FeedbackError(422, "use a separate unkeyed request to promote a draft")
         if req.label is None and req.promote_proposal_id is None:
             raise FeedbackError(422, "provide a label, a promote_proposal_id, or both")
         result = self.scored.get(req.transaction_id)
@@ -60,19 +63,22 @@ class FeedbackService:
                 out["promoted_rule_id"] = spec.id
 
         with self._lock:
-            return self._record(req, result, out)
+            return self._record(req, result, out, key)
 
-    def _record(self, req, result, out):
+    def _record(self, req, result, out, key):
         if req.label is not None:
             event = TransactionEvent.model_validate(result["event"])
             label = int(req.label == "CONFIRMED_FRAUD")
-            self.on_label(event, label)
-            store = self.case_store_getter()
+            digest = lambda text: hashlib.sha256(text.encode()).hexdigest()
+            known_at = self.on_label(event, label, digest(key) if key else None, digest(req.model_dump_json()))
+            if known_at is None and out["promoted_rule_id"] is None:
+                return out  # acknowledged retry/no change; do not refresh label availability
+            store = self.case_store_getter() if known_at is not None else None
             if store is not None and not label:
                 out["case_store_updated"] = store.retract(f"feedback:{event.transaction_id}")
             if store is not None and label == 1:
                 from rag.case_store import case_from_event
-                out["case_store_updated"] = store.add([case_from_event(event, 1, "feedback")]) > 0
+                out["case_store_updated"] = store.add([case_from_event(event, 1, "feedback", known_at)]) > 0
 
         entry = {"at": datetime.now(timezone.utc).isoformat(), **req.model_dump(), "decision": result["decision"],
                  "probability": result["probability"], **{k: out[k] for k in ("promoted_rule_id", "case_store_updated")}}

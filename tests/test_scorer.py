@@ -91,7 +91,6 @@ def test_sync_latency_under_100ms(scorer):
 
 def test_anomaly_score_bounded(dataset):
     from features.pipeline import build_offline
-    import pandas as pd
-    X, _, _ = build_offline(dataset.head(500), pd.Series(False, index=dataset.head(500).index))
+    X, _, _ = build_offline(dataset.head(500))
     scores = AnomalyModel(n_estimators=20).fit(X).transform(X)
     assert scores.min() >= 0 and scores.max() <= 1

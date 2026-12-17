@@ -2,6 +2,7 @@
 import hashlib
 import json
 import math
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -12,6 +13,8 @@ from typing import Any
 import joblib
 import lightgbm as lgb
 import numpy as np
+from sklearn.linear_model import LogisticRegression
+from sklearn.utils.validation import check_is_fitted
 from scipy.special import expit
 
 from features.graph_features import evidence
@@ -82,16 +85,39 @@ class Scorer:
         needed = ("lgbm.txt", "anomaly.joblib", "calibrator.joblib")
         if not all((root / name).is_file() for name in (*needed, "feature_meta.json")):
             raise ArtifactsMissing(f"incomplete model at {root}; run: python -m models.train")
-        meta = json.loads((root / "feature_meta.json").read_text())
-        expected = MODEL_FEATURES if meta.get("source") == "legacy_control" else DYNAMIC_FEATURES
-        if meta.get("version") != 3 or meta.get("features") != expected:
-            raise ValueError("incompatible model schema; retrain with python -m models.train")
-        # Integrity check against accidental mixing; load only trusted, locally trained joblib files.
+        try:
+            meta = json.loads((root / "feature_meta.json").read_text())
+            expected = MODEL_FEATURES if meta["source"] == "legacy_control" else DYNAMIC_FEATURES
+            digest = lambda value: isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+            if (meta["version"] != 3 or meta["features"] != expected
+                    or meta["source"] not in {"synthetic_sessions", "local_csv", "legacy_control"}
+                    or not digest(meta["dataset_sha256"])
+                    or datetime.fromisoformat(meta["serving_from"]).tzinfo is not None
+                    or type(meta["review_above"]) not in (float, int)
+                    or not 0 <= meta["review_above"] <= 1
+                    or not all(digest(meta["model_sha256"][name]) for name in needed)):
+                raise ValueError("unsupported or invalid model metadata")
+        except (KeyError, ValueError, TypeError) as exc:
+            raise ValueError("invalid model manifest; retrain with python -m models.train") from exc
+
+        # Integrity checks detect accidental mixing, not maliciously replaced manifests.
+        # Load only trusted, locally trained files.
         for name in needed:
             if hashlib.sha256((root / name).read_bytes()).hexdigest() != meta["model_sha256"][name]:
                 raise ValueError(f"artifact checksum mismatch: {name}")
-        scorer = cls(lgb.Booster(model_file=str(root / "lgbm.txt")), AnomalyModel.load(root / "anomaly.joblib"),
-                     joblib.load(root / "calibrator.joblib"), meta, rules, builder)
+        booster = lgb.Booster(model_file=str(root / "lgbm.txt"))
+        anomaly = AnomalyModel.load(root / "anomaly.joblib")
+        calibrator = joblib.load(root / "calibrator.joblib")
+        if (booster.feature_name() != expected or booster.num_model_per_iteration() != 1
+                or not isinstance(anomaly, AnomalyModel) or not isinstance(calibrator, LogisticRegression)):
+            raise ValueError("incompatible model components; retrain with python -m models.train")
+        check_is_fitted(anomaly.forest)
+        check_is_fitted(calibrator)
+        if (calibrator.n_features_in_ != 1 or list(calibrator.classes_) != [0, 1]
+                or not np.isfinite(calibrator.coef_).all() or not np.isfinite(calibrator.intercept_).all()
+                or not math.isfinite(anomaly.lo) or not math.isfinite(anomaly.hi) or anomaly.lo > anomaly.hi):
+            raise ValueError("invalid model components; retrain with python -m models.train")
+        scorer = cls(booster, anomaly, calibrator, meta, rules, builder)
         if history is not None:
             for rec in history.to_dict("records"):
                 scorer.observe(TransactionEvent.model_validate(rec))
@@ -151,7 +177,7 @@ class Scorer:
             latency_ms=round((time.perf_counter() - start) * 1000, 3),
             scored_at=datetime.now(timezone.utc).isoformat(), event=event.model_dump(mode="json"))
 
-    def add_label(self, event: TransactionEvent, label: int, known_at=None):
+    def add_label(self, event: TransactionEvent, label: int, known_at):
         with self._lock:
             self.builder.graph.add_label(event.model_dump(), label, known_at)
 

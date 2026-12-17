@@ -22,7 +22,7 @@ class FakeEncoder:
 
 
 def cases(n, offset=0):
-    return [{"case_id": f"c{i}", "label": 1, "text": f"merchant electronics tokyo amount {i} failed attempts {i % 5}"}
+    return [{"case_id": f"c{i}", "label": 1, "known_at": "2024-01-01", "text": f"merchant electronics tokyo amount {i} failed attempts {i % 5}"}
             for i in range(offset, offset + n)]
 
 
@@ -134,3 +134,30 @@ def test_failed_encode_does_not_poison_case_ids(tmp_path):
         store.add(cases(1, offset=10))
     enc.fail = False
     assert store.add(cases(1, offset=10)) == 1 and len(store) == store.index.ntotal == 4
+
+
+def test_digest_mismatch_stops_before_faiss_decoder(tmp_path, monkeypatch):
+    import faiss
+    CaseStore.create(tmp_path, FakeEncoder(), cases(4))
+    (tmp_path / "index.faiss").write_bytes(b"partial local write")
+
+    def never(*_):
+        pytest.fail("damaged case store must not reach FAISS decoder")
+
+    monkeypatch.setattr(faiss, "read_index", never)
+    with pytest.raises(CaseStoreError, match="checksum mismatch"):
+        CaseStore.load(tmp_path, FakeEncoder())
+
+
+def test_valid_digest_does_not_hide_mismatched_vector_dimensions(tmp_path):
+    import faiss
+    CaseStore.create(tmp_path, FakeEncoder(), cases(4))
+    idx = faiss.IndexFlatIP(2)
+    idx.add(np.ones((4, 2), dtype=np.float32))
+    index_path = tmp_path / "index.faiss"
+    faiss.write_index(idx, str(index_path))
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()),
+                                "index_sha256": hashlib.sha256(index_path.read_bytes()).hexdigest()}))
+    with pytest.raises(CaseStoreError, match="dimensionality"):
+        CaseStore.load(tmp_path, FakeEncoder())

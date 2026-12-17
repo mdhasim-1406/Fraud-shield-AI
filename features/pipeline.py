@@ -31,7 +31,7 @@ class FeatureBuilder:
         features["hour"] = event.timestamp.hour
         features["failed_transaction_count_7d"] = event.failed_transaction_count_7d
         features.update(self.velocity.features(event.user_id, event.timestamp, event.transaction_amount))
-        features.update(self.graph.features(data, advisory=False, extended=True))
+        features.update(self.graph.features(data, extended=True))
         return features
 
     def commit(self, event: TransactionEvent):
@@ -46,8 +46,8 @@ def to_model_frame(rows):
     return df
 
 
-def build_offline(df: pd.DataFrame, label_mask=None, builder=None):
-    """Replay exactly the live path. Old label_mask accepted for compatibility but outcome-blind by design."""
+def build_offline(df: pd.DataFrame, builder=None):
+    """Replay exactly the live path, without using outcomes."""
     if not df["timestamp"].is_monotonic_increasing:
         raise ValueError("replay must be ordered by event time")
     builder = builder or FeatureBuilder()

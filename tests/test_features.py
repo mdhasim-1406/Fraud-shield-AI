@@ -1,8 +1,6 @@
 import math
 from datetime import datetime, timedelta
 
-import pandas as pd
-
 from features.graph_features import EntityGraph
 from features.pipeline import MODEL_FEATURES, build_offline
 from features.velocity_store import InMemoryVelocityStore, VelocityStore
@@ -25,26 +23,30 @@ def test_velocity_windows_count_only_strictly_past_events():
     assert store.features("other", T0, 1.0)["user_prior_tx_count"] == 0
 
 
-def test_graph_features_and_labels():
+def test_graph_category_novelty_is_not_peer_outcome_evidence():
     g = EntityGraph()
-    e1 = {"user_id": "u1", "device_type": "Mobile", "location": "Tokyo", "merchant_category": "Travel", "card_type": "Visa"}
-    assert g.features(e1) == {"graph_user_degree": 0.0, "graph_new_attr_count": 4.0, "graph_attr_fraud_density": 0.0}
-    g.observe(e1, label=1)
-    g.observe({**e1, "user_id": "u2"}, label=0)
-    f = g.features({**e1, "location": "London"})
+    e1 = {"user_id": "u1", "transaction_id": "t1", "timestamp": T0, "device_type": "Mobile",
+          "location": "Tokyo", "merchant_category": "Travel", "card_type": "Visa"}
+    assert g.features(e1)["graph_new_attr_count"] == 4
+    g.observe(e1)
+    g.add_label(e1, 1, T0)
+    later = {**e1, "timestamp": T0 + timedelta(minutes=1), "location": "London"}
+    f = g.features(later, extended=True)
     assert f["graph_user_degree"] == 4 and f["graph_new_attr_count"] == 1
-    assert 0 < f["graph_attr_fraud_density"] < 1
+    assert f["graph_attr_fraud_density"] is None  # compatibility placeholder, no category-based inference
+    assert math.isnan(f["entity_device_confirmed_density"])
 
 
 def test_graph_skips_missing_entity_columns():
     g = EntityGraph()
-    g.observe({"user_id": "u1", "location": "Tokyo"})
-    assert g.features({"user_id": "u1", "location": "Tokyo", "device_type": None})["graph_user_degree"] == 1
+    g.observe({"user_id": "u1", "timestamp": T0, "location": "Tokyo"})
+    assert g.features({"user_id": "u1", "timestamp": T0 + timedelta(seconds=1),
+                       "location": "Tokyo", "device_type": None})["graph_user_degree"] == 1
 
 
 def test_offline_build_is_past_only_and_leak_free(dataset):
     df = dataset.head(400)
-    X, events, _ = build_offline(df, pd.Series(True, index=df.index))
+    X, events, _ = build_offline(df)
     assert not set(LEAKAGE_EXCLUDED) & set(X.columns)
     assert set(MODEL_FEATURES) - set(X.columns) == {"anomaly_score"}
     first_seen = ~df["user_id"].duplicated()

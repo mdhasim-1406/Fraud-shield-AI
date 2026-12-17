@@ -90,10 +90,19 @@ class AppState:
         self.feedback = FeedbackService(Path(artifacts_dir) / "feedback.jsonl", self.scored, self.proposals, rules_path,
                                         RULE_CONTEXT_FIELDS, self._label, lambda: self.case_store)
 
-    def _label(self, event, label):
+    def _label(self, event, label, key, payload):
         with self.lock:
-            known_at = self.journal.confirm(event.transaction_id, label)
-            self.scorer.add_label(event, label, known_at)
+            if not self.healthy:
+                raise FeedbackError(503, "restart to replay the decision journal")
+            known_at = self.journal.confirm(event.transaction_id, label, key, payload)
+            if known_at is not None:
+                try:
+                    self.scorer.add_label(event, label, known_at)
+                except Exception as exc:
+                    self.healthy = False
+                    logger.exception("outcome projection unavailable")
+                    raise FeedbackError(503, "restart to replay the outcome journal") from exc
+            return known_at
 
     def _remember(self, result):
         self.scored.put(result["transaction_id"], result)
@@ -245,9 +254,11 @@ def create_app(artifacts_dir: Path = settings.ARTIFACTS_DIR, rules_path: Path = 
         }
 
     @app.post("/api/v1/feedback")
-    def feedback(req: FeedbackRequest):
+    def feedback(req: FeedbackRequest, idempotency_key: Optional[str] = Header(None, min_length=1, max_length=128)):
         try:
-            return fs().feedback.submit(req)
+            return fs().feedback.submit(req, idempotency_key)
+        except DuplicateTransaction as e:
+            raise HTTPException(status_code=409, detail=str(e))
         except FeedbackError as e:
             raise HTTPException(status_code=e.status, detail=str(e))
 

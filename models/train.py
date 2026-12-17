@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+from datetime import timedelta
 from pathlib import Path
 
 import joblib
@@ -131,7 +132,8 @@ def train(csv, out, sample_frac=1.0, rules_path=settings.RULES_PATH, *, seed=42,
              for name in ("lgbm.txt", "anomaly.joblib", "calibrator.joblib")}
     if source == "synthetic_sessions":
         from rag.case_store import case_from_event
-        examples = [case_from_event(events[i], 1, "history") for i in np.flatnonzero(masks["train"] & (y == 1))[:2000]]
+        examples = [case_from_event(events[i], 1, "history", events[i].timestamp + timedelta(days=delay_days))
+                    for i in np.flatnonzero(masks["train"] & (y == 1))[:2000]]
         (model_dir / "training_cases.json").write_text(json.dumps(examples))
     meta = dict(version=VERSION, features=features, source=source, dataset_sha256=digest,
                 lightgbm_version=lgb.__version__, model_sha256=files,

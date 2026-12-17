@@ -1,7 +1,7 @@
 import asyncio
 import json
 import shutil
-from datetime import date
+from datetime import date, datetime, timezone
 
 import httpx
 import pytest
@@ -122,8 +122,12 @@ def test_unscored_transaction_is_tool_error(env):
 
 
 def feedback_service(env, labels):
+    def label(ev, lab, *_):
+        labels.append((ev.transaction_id, lab))
+        return datetime.now(timezone.utc)
+
     return FeedbackService(env["rules_path"].parent / "feedback.jsonl", env["scored"], env["proposals"], env["rules_path"],
-                           RULE_CONTEXT_FIELDS, lambda ev, lab: labels.append((ev.transaction_id, lab)), lambda: env["store"])
+                           RULE_CONTEXT_FIELDS, label, lambda: env["store"])
 
 
 def test_feedback_logs_label_updates_graph_and_case_store(env):
@@ -249,3 +253,18 @@ def test_concurrent_promotion_adds_rule_once(env):
     [t.start() for t in threads]; [t.join() for t in threads]
     ids = [r["id"] for r in yaml.safe_load(env["rules_path"].read_text())["rules"]]
     assert ids.count(pid) == 1 and outcomes.count("ok") == 1 and outcomes.count(409) == 3
+
+
+def test_case_search_ranks_only_prior_eligible_evidence(env):
+    ev = TransactionEvent.model_validate(env["scored"].get("TX_F")["event"])
+    future_and_self = [
+        {"case_id": "future", "label": 1, "text": ev.to_context_text(), "known_at": "2025-01-01"},
+        {"case_id": "tie", "label": 1, "text": ev.to_context_text(), "known_at": "2024-02-01T15:30:00+05:30"},
+        {"case_id": "self", "label": 1, "text": ev.to_context_text(), "known_at": "2023-01-01",
+         "transaction_id": "TX_F"},
+        {"case_id": "unknown", "label": 1, "text": ev.to_context_text()},
+    ]
+    env["store"].add(future_and_self)
+    assert env["store"].search(ev.to_context_text(), 1)[0]["case_id"] in {c["case_id"] for c in future_and_self}
+    cases_found = env["tools"].search_similar_fraud_cases("TX_F", top_k=3)["cases"]
+    assert len(cases_found) == 3 and all(c["case_id"].startswith("c") for c in cases_found)

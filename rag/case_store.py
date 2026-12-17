@@ -11,7 +11,7 @@ import os
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol
 
 import faiss
 import joblib
@@ -122,26 +122,30 @@ class CaseStore:
         missing = [n for n, p in paths.items() if not p.exists()]
         if missing:
             raise CaseStoreError(f"case store at {d} is missing {missing}; run: python -m rag.case_store")
-        m = json.loads(paths["manifest.json"].read_text())
-        if encoder is None:  # restore the encoder the store was built with
+        try:
+            m = json.loads(paths["manifest.json"].read_text())
+            if m["version"] != MANIFEST_VERSION:
+                raise ValueError("unsupported manifest version")
+            if _sha(paths["index.faiss"]) != m["index_sha256"] or _sha(paths["cases.json"]) != m["cases_sha256"]:
+                raise ValueError("checksum mismatch (partial write or manual edit)")
+            cases = json.loads(paths["cases.json"].read_text())
+            ids = {row["case_id"] for row in cases}
+            if (not isinstance(cases, list) or not len(ids) == len(cases) == m["count"]
+                    or any(not isinstance(row["case_id"], str) or not isinstance(row["text"], str) for row in cases)):
+                raise ValueError("case metadata is incomplete, duplicated, or misaligned")
             enc_path = d / "encoder.joblib"
-            if m.get("encoder_sha256"):
-                if not enc_path.exists() or _sha(enc_path) != m["encoder_sha256"]:
-                    raise CaseStoreError("refusing to load case store: encoder.joblib missing or checksum mismatch")
-                encoder = TfidfEncoder.load(enc_path)
-            else:
-                encoder = MiniLMEncoder(m["encoder"])
-        problems = []
-        if m.get("encoder") != encoder.name or m.get("dim") != encoder.dim:
-            problems.append(f"built with {m.get('encoder')}/{m.get('dim')}, loading with {encoder.name}/{encoder.dim}")
-        if _sha(paths["index.faiss"]) != m.get("index_sha256") or _sha(paths["cases.json"]) != m.get("cases_sha256"):
-            problems.append("checksum mismatch (partial write or manual edit)")
-        index = faiss.read_index(str(paths["index.faiss"]))
-        cases = json.loads(paths["cases.json"].read_text())
-        if not (index.ntotal == len(cases) == m.get("count")):
-            problems.append(f"index has {index.ntotal} vectors, metadata {len(cases)}, manifest {m.get('count')}")
-        if problems:
-            raise CaseStoreError("refusing to load case store: " + "; ".join(problems))
+            if m.get("encoder_sha256") and (not enc_path.is_file() or _sha(enc_path) != m["encoder_sha256"]):
+                raise ValueError("encoder.joblib missing or checksum mismatch")
+            if encoder is None:
+                encoder = TfidfEncoder.load(enc_path) if m.get("encoder_sha256") else MiniLMEncoder(m["encoder"])
+            if m["encoder"] != encoder.name or m["dim"] != encoder.dim:
+                raise ValueError("encoder does not match manifest")
+            # Local, trusted artifacts only. Hashes detect accidental corruption, not malicious replacements.
+            index = faiss.read_index(str(paths["index.faiss"]))
+            if (not isinstance(index, faiss.IndexFlatIP) or index.d != encoder.dim or index.ntotal != len(cases)):
+                raise ValueError("index type, dimensionality, or count does not match manifest")
+        except (KeyError, TypeError, ValueError, AttributeError, RuntimeError) as exc:
+            raise CaseStoreError(f"refusing to load case store: {exc}") from exc
         return cls(d, encoder, index, cases)
 
     def _persist(self) -> None:
@@ -192,11 +196,18 @@ class CaseStore:
             self._persist()
             return True
 
-    def search(self, text: str, top_k: int = 3) -> List[Dict[str, Any]]:
+    def search(self, text: str, top_k: int = 3,
+               eligible: Optional[Callable[[Dict[str, Any]], bool]] = None) -> List[Dict[str, Any]]:
         with self._lock:
-            if self.index.ntotal == 0:
+            count = self.index.ntotal
+            params = None
+            if eligible is not None:
+                ids = np.array([i for i, case in enumerate(self.cases) if eligible(case)], dtype=np.int64)
+                count = len(ids)
+                params = faiss.SearchParameters(sel=faiss.IDSelectorBatch(ids)) if count else None
+            if count == 0 or top_k <= 0:
                 return []
-            scores, ids = self.index.search(_normalize(self.encoder.encode([text])), min(top_k, self.index.ntotal))
+            scores, ids = self.index.search(_normalize(self.encoder.encode([text])), min(top_k, count), params=params)
             return [{**self.cases[i], "similarity": round(float(min(max(s, 0.0), 1.0)), 4)}
                     for s, i in zip(scores[0], ids[0]) if i >= 0]
 
@@ -204,10 +215,15 @@ class CaseStore:
         return len(self.cases)
 
 
-def case_from_event(event, label: int, source: str) -> Dict[str, Any]:
+def case_from_event(event, label: int, source: str, known_at=None) -> Dict[str, Any]:
     outcome = "confirmed fraud" if label else "legitimate"
+    if known_at is None:
+        known_at = datetime.now(timezone.utc) if source == "feedback" else event.timestamp
+    if known_at.tzinfo is not None:
+        known_at = known_at.astimezone(timezone.utc).replace(tzinfo=None)
+    known_at = max(known_at, event.timestamp)
     return {"case_id": f"{source}:{event.transaction_id}", "transaction_id": event.transaction_id, "label": int(label),
-            "known_at": (datetime.now(timezone.utc).replace(tzinfo=None) if source == "feedback" else event.timestamp).isoformat(),
+            "known_at": known_at.isoformat(),
             "source": source, "text": f"{event.to_context_text()} Outcome: {outcome}.",
             "amount": event.transaction_amount, "merchant_category": event.merchant_category,
             "location": event.location, "failed_transaction_count_7d": event.failed_transaction_count_7d}

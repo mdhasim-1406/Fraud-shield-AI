@@ -165,7 +165,8 @@ def test_v3_end_to_end_no_model_downloads(tmp_path, monkeypatch):
     assert report["test"]["retrospective_top_k"]["flag_rate"] == report["static_model"]["retrospective_top_k"]["flag_rate"]
     store = build_default_store(tmp_path / "cases", "tfidf", artifacts=tmp_path)
     end = datetime.fromisoformat(report["windows"]["train"]["last_event"])
-    assert all(datetime.fromisoformat(s["known_at"]) <= end for s in store.cases)
+    assert all(datetime.fromisoformat(s["known_at"]) <= end + timedelta(days=7)
+               and datetime.fromisoformat(s["known_at"]) < scorer.serving_from for s in store.cases)
     json.dumps(result.to_dict(), allow_nan=False)
 
 
@@ -224,3 +225,54 @@ def test_loopback_only():
         local_host("0.0.0.0")
     with pytest.raises(ValueError):
         local_url("https://localhost.example.com")
+
+
+def test_concurrent_same_transaction_different_keys_commit_once(make_client):
+    body = event(transaction_id="RACE")
+    with make_client() as c, ThreadPoolExecutor(max_workers=2) as pool:
+        keys = [{"Idempotency-Key": f"race-{i}"} for i in range(2)]
+        replies = list(pool.map(lambda key: c.post(URL, headers=key, json=body), keys))
+        assert sorted(r.status_code for r in replies) == [200, 409]
+        i = next(i for i, r in enumerate(replies) if r.status_code == 200)
+        assert c.post(URL, headers=keys[i], json=body).json() == replies[i].json()
+        assert c.get("/api/v1/stats").json()["total_scored"] == 1
+
+
+def test_feedback_key_replay_cannot_restore_corrected_outcome(make_client):
+    tx = "LABEL-RACE"
+    body = {"transaction_id": tx, "analyst": "ana", "label": "CONFIRMED_FRAUD"}
+    url = "/api/v1/feedback"
+    with make_client() as c, ThreadPoolExecutor(max_workers=3) as pool:
+        assert c.post(URL, json=event(transaction_id=tx, device_id="stable")).status_code == 200
+        results = list(pool.map(lambda _: c.post(url, headers=KEY, json=body), range(3)))
+        assert all(r.status_code == 200 for r in results)
+        assert sum(r.json()["case_store_updated"] for r in results) == 1
+        assert c.post(url, json={**body, "label": "FALSE_POSITIVE"}).status_code == 200
+    with make_client() as c:
+        assert not c.post(url, headers=KEY, json=body).json()["case_store_updated"]
+        assert c.post(url, headers=KEY, json={**body, "notes": "changed"}).status_code == 409
+        outcomes = list(c.app.state.fs.journal.outcomes())
+        assert [(e["transaction_id"], label) for e, label, _ in outcomes] == [(tx, 1), (tx, 0)]
+        assert c.post(url, headers={"Idempotency-Key": "fresh"}, json=body).json()["case_store_updated"]
+        outcomes = list(c.app.state.fs.journal.outcomes())
+        assert [label for _, label, _ in outcomes] == [1, 0, 1]
+
+
+@pytest.mark.parametrize("patch", [
+    {"review_above": float("nan")}, {"source": "unknown"}, {"serving_from": "yesterday"},
+    {"dataset_sha256": "../outside"}, {"model_sha256": {}},
+])
+def test_bad_model_manifest_stops_before_binary_load(artifacts, tmp_path, monkeypatch, patch):
+    import shutil
+    from models import scorer
+    shutil.copytree(artifacts / "model", tmp_path / "model")
+    path = tmp_path / "model/feature_meta.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **patch}))
+
+    def never(*_, **__):
+        pytest.fail("invalid manifest must not reach a binary decoder")
+
+    monkeypatch.setattr(scorer.lgb, "Booster", never)
+    monkeypatch.setattr(scorer.joblib, "load", never)
+    with pytest.raises(ValueError, match="invalid model manifest"):
+        Scorer.load(tmp_path, build_rule_engine(settings.RULES_PATH))

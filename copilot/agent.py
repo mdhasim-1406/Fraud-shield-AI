@@ -160,8 +160,18 @@ class CopilotTools:
             return {"available": False, "cases": [], "reason": "case store not loaded (python -m rag.case_store)"}
         from schema import TransactionEvent
         event = TransactionEvent.model_validate(self._result(tx_id)["event"])
-        hits = [hit for hit in store.search(event.to_context_text(), top_k)
-                if hit.get("known_at", "") < event.timestamp.isoformat() and hit.get("transaction_id") != tx_id]
+        def eligible(hit):
+            if hit.get("transaction_id") == tx_id or hit.get("label") != 1:
+                return False
+            try:
+                at = datetime.fromisoformat(hit["known_at"])
+            except (KeyError, TypeError, ValueError):
+                return False
+            if at.tzinfo is not None:
+                at = at.astimezone(timezone.utc).replace(tzinfo=None)
+            return at < event.timestamp
+
+        hits = store.search(event.to_context_text(), top_k, eligible=eligible)
         return {"available": True, "cases": [{k: h[k] for k in ("case_id", "label", "similarity", "text")} for h in hits]}
 
     def draft_shadow_rule(self, tx_id: str, pattern_summary: str, draft: RuleDraft) -> Dict[str, Any]:
