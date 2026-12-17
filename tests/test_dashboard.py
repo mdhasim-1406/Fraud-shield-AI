@@ -130,3 +130,16 @@ def test_allowed_event_with_three_confirmed_peers_has_shadow_investigation(make_
                                                      "label": "FALSE_POSITIVE"}).status_code == 200
         after = event(transaction_id="next", user_id="new", timestamp=datetime.now(timezone.utc).isoformat(), **tokens)
         assert client.post("/api/v1/analyze", json=after).json()["entities"]["entity_device_confirmed_users"] == 2
+
+
+def test_offline_report_viewer_accepts_only_report_content():
+    import json
+    from dashboard import read_policy_report
+
+    for status in ("selected", "unavailable"):
+        outcome = dict(status=status, reason=None, constraints={"budget": .02},
+                       cutoff=.8 if status == "selected" else None, operator=">=",
+                       policy={"precision": .5} if status == "selected" else None, holdout=None)
+        assert read_policy_report(json.dumps({"test": {"constrained_review": outcome}})) == outcome
+    assert "error" in read_policy_report("/tmp/eval_report.json")
+    assert "error" in read_policy_report('{"test": []}')

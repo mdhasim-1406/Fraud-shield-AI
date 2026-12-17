@@ -207,6 +207,21 @@ def analyze_manual(text):
     return {"error": err} if err else out
 
 
+
+def read_policy_report(text):
+    """Display an explicitly pasted offline result; there are no server file reads or writes."""
+    try:
+        if not text or len(text) > 1_000_000:
+            raise ValueError("Paste a report smaller than 1 MB.")
+        report = json.loads(text)
+        result = report["test"]["constrained_review"]
+        if not isinstance(result, dict) or result.get("status") not in {"selected", "unavailable"}:
+            raise ValueError("Expected a constrained cutoff result.")
+        return {key: result[key] for key in ("status", "reason", "constraints", "cutoff", "operator", "policy", "holdout")}
+    except (ValueError, KeyError, TypeError):
+        return {"error": "Paste a valid eval_report.json from a run with cutoff constraints."}
+
+
 def load_rules():
     data, err = api_get("/api/v1/rules")
     if err:
@@ -227,6 +242,7 @@ CSS = """
        justify-content:space-between;gap:12px;flex-wrap:wrap}
 #mast h1 {font-size:25px;font-weight:700;margin:0;color:white;letter-spacing:-.6px}
 #mast span {font-size:12px;letter-spacing:1.6px;color:#99f6e4;font-weight:700}
+#mast > div {color:#e0f2fe}
 .tiers {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:12px}
 .tiers .tier {border:1px solid var(--border-color-primary);border-top-width:3px;border-radius:10px;
               padding:12px 18px;font:600 12px system-ui;letter-spacing:1.2px}
@@ -292,6 +308,11 @@ def create_ui():
                     reload_rules = gr.Button("Refresh rules")
                 rules_df = gr.Dataframe(label="Rule registry", interactive=False, wrap=True, row_count=0)
                 props_df = gr.Dataframe(label="Proposals", interactive=False, wrap=True, row_count=0)
+            with gr.Tab("Offline evaluation"):
+                gr.Markdown("Paste the local evaluation report from a constrained cutoff run. This view cannot change decisions or rules.")
+                report_json = gr.Textbox(label="eval_report.json", lines=5, max_lines=10)
+                cutoff_view = gr.JSON(label="Review cutoff and holdout metrics")
+                gr.Button("Show cutoff result").click(read_policy_report, report_json, cutoff_view)
 
         outputs = [status, stats, table, items]
         rules_out = [rules_md, rules_df, props_df]

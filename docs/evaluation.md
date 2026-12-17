@@ -66,6 +66,25 @@ Run [the historical benchmark](../scripts/benchmark_worldline.py) using `python 
 
 Split by time at the 50th, 65th and 80th percentiles for fitting, calibration, policy and test. The frozen cutoffs produced **different** workloads. Logistic regression found two extra frauds but required 32 more reviews. Neither the model ranking nor the cutoff transfers directly to the local simulator.
 
+## Reduce false alarms without hiding missed fraud
+
+In the external synthetic replay, the velocity model found 564 frauds in 7,889 reviews. The other 7,325 reviews were legitimate events: about **93% of alerts**, but **1.85% of all legitimate events**. These rates are for the fixed-budget retrospective comparison, not a live deployment.
+
+1. Use mature labels and a chronological policy window separate from fitting and final evaluation. Plot review volume, precision, recall and false-positive rate across thresholds.
+2. Set the maximum reviews per day, the minimum useful precision and the acceptable false-positive rate with the review team. Pick the highest-recall threshold that meets those constraints. If none do, stay in shadow and inspect false positives by segment before changing features or rules.
+3. Freeze the selection and compare against the existing policy on a later untouched window. Report fraud missed alongside false alerts. Keep graph-only flags advisory and prefer analyst review over automated actions until an authorized pilot meets those gates.
+
+Run the optional cutoff analysis with example capacity and quality limits (these values are for a synthetic demonstration, not recommended production thresholds):
+
+```bash
+python -m models.train --out /tmp/fraudshield-policy-demo \
+  --budget .02 --min-precision .10 --max-fpr .02
+```
+
+Read `test.constrained_review` in `/tmp/fraudshield-policy-demo/eval_report.json`. The tool selects a cutoff from mature policy labels, keeps tied scores together and measures the frozen cutoff on the untouched test window. When no nonempty queue meets the constraints, it reports `unavailable`. Test results can miss the limits even when the policy window met them. The constrained recommendation is report-only. The existing `--budget` also sizes the ordinary shadow queue in the chosen output directory; use a separate `--out` to leave the running model artifacts untouched.
+
+On the default seeded synthetic holdout (8,708 events, 166 frauds), the example constraints produced 28 fraud hits and 115 false alerts out of 143 reviews. The ordinary shadow cutoff produced 31 hits and 131 false alerts out of 162 reviews. Fewer false alerts also meant three more missed frauds; this example does not justify promotion. The earlier 7,889-review comparison is a separate benchmark.
+
 ## Before changing the default
 
 Keep raw data outside the checkout. Record the source revision, input checksum, time windows, outcome delay and review budget. Compare identical time periods with complete outcomes, include subgroup errors and latency, and reserve a new untouched period after selecting a model. Do not use traffic from `simulation_manager.py` as performance evidence.

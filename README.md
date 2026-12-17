@@ -4,6 +4,12 @@ FraudShield is a local workbench for transaction risk. Score a synthetic event, 
 
 [Desktop & mobile guide](docs/dashboard.md) · [How scoring changed](docs/architecture.md) · [Benchmarks](docs/evaluation.md) · [Contributing](CONTRIBUTING.md)
 
+## Dashboard preview
+
+![Gradio desktop review queue with synthetic events and a selected graph investigation](docs/images/gradio-desktop.jpg)
+
+[Mobile screenshot and walkthrough](docs/dashboard.md#screenshots). The shown data is synthetic; the dashboard is observe-only.
+
 ## First decision
 
 Use Python 3.12 and a fresh checkout. Commands below run from the repository root on Linux, WSL or macOS. The default path needs no credentials, external inference service or downloaded model.

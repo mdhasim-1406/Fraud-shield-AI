@@ -4,6 +4,18 @@
 
 Open [127.0.0.1:7860](http://127.0.0.1:7860) on the host running the dashboard. If a default port is in use, see [custom ports](../README.md#use-different-ports). **OBSERVE ONLY** means there are no payment actions. Scoring, feedback and draft promotion still write local state. Use synthetic inputs and a disposable copy of the rules for practice.
 
+## Screenshots
+
+Both are actual Gradio browser captures with synthetic transactions. The selected transaction stayed **ALLOW**, while a shared-device match opened a shadow investigation.
+
+### Desktop (1440 px)
+
+![Desktop review queue, transaction evidence, and advisory investigation](images/gradio-desktop.jpg)
+
+### Mobile (390 px)
+
+<img src="images/gradio-mobile.jpg" width="390" alt="Phone-width Gradio review queue and selected synthetic transaction evidence">
+
 ## Desktop and mobile
 
 | Task | Desktop browser (1280 px) | Mobile browser layout (320–390 px) |
@@ -22,6 +34,10 @@ This is a responsive web page, not a native app. To try the narrow layout, use t
 4. **Read the investigation.** Use **Refresh report** for pending work. Ordinary ALLOW events have no report. **Graph alerts** can include ALLOW events: a network match opens an advisory investigation without changing the decision. Unknown means no usable identifier, not zero peers.
 5. **Analyst actions** are optional. Enter a test analyst name, then **Confirm fraud** or **Mark false positive** only for a known test outcome. A correction changes later evidence, not the original decision. If a draft ID exists, **Add draft to shadow only** writes to the rule registry. It cannot enable enforcement.
 6. **Rules & drafts → Refresh rules.** Inspect thresholds, mode, owner, expiry and proposal status. A draft, SHADOW hit or expired rule cannot override a model tier.
+
+## Inspect a cutoff recommendation
+
+Run the [offline cutoff analysis](evaluation.md#reduce-false-alarms-without-hiding-missed-fraud). In **Offline evaluation**, paste the contents of the resulting `eval_report.json` and choose **Show cutoff result**. The view shows the policy-window and holdout metrics separately, or explains that a cutoff is unavailable. It does not change the live score, rules or stored events.
 
 ## When something looks wrong
 
